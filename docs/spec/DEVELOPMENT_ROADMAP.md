@@ -6,7 +6,8 @@
 
 ### 0. 已完成前置项
 - **Antigravity CLI 适配（切片 A–D，`4954e36` / `34bf051` / `4b1dab0` / `e2601c9`）与桌面启动器体验修复（`10fe52f`）**：发起侧 MCP 自动接入（`~/.gemini/config/mcp_config.json`）与 `agent:antigravity-t` 身份过滤、`agy` 原生执行通道 + 3 模型/思考强度硬约束、受管角色宿主与全生命周期、代理透传与日志脱敏、Chrome 托盘自动退出与 MCP 脱敏诊断日志。**2026-11-29 用户确认实机人工验收全部通过**。
-- **离线可用 + 本机安全双补齐（切片 1，2026-11-29 已完成并独立对抗复核 `APPROVED`）**：见下方 #1、#2。
+- **离线可用 + 本机安全双补齐（切片 1，`a2507eb`，2026-11-29 独立对抗复核 `APPROVED`、用户验收通过）**：见下方 #1、#2。
+- **门面截图刷新 + `main` 默认分支对齐（切片 2，2026-11-29，独立只读复核 `APPROVED`）**：见下方 #8、#12。
 
 ### 1. 安全与“本地优先”体验（最高性价比）
 1. **~~前端 4 个 CDN 静态库本地化（`web/vendor/`）~~（2026-11-29 已完成，独立对抗复核 `APPROVED`）**：`web/index.html` 全部 5 个外链静态资产（Tailwind `2.2.19`、highlight.js `11.11.1` CSS+JS、marked `18.3.0` UMD、DOMPurify `3.2.7`）已锁定版本本地化至 `web/vendor/` 并附 `MANIFEST.json`（SHA-256 与许可清单），移除悬空 `sourceMappingURL`，`build_portable.py` 打包扫描通过，真实 Chrome 158 物理断外网实测渲染/XSS 清洗/代码高亮全部正常（0 外网请求）。
@@ -20,13 +21,13 @@
 7. **已下线/取消功能的代码包袱清理**：对已停用或取消的独立群聊 UI、会议、连接内主动跟进（`talk_follow_tasks` / `controlled_wait`）、定时任务表（`agent_task_schedules`）及 `web/index.html` 旧 DOM 统一做废弃标记或安全剥离。
 
 ### 3. 工程基建、Git 卫生与构建一致性
-8. **Git 默认分支对齐与本地临时项清理**：将活跃分支 `codex/terminal-return-codex` 合并/对齐至 `main`（当前 `main` 远远落后于 `v0.1.0` 与 Antigravity 适配，访客克隆默认分支拿不到最新代码）；按安全回收规则清理/归档本地残留的 30+ 个旧 worktree 分支及根目录遗留未跟踪临时项。
+8. **~~Git 默认分支对齐与失效 worktree 元数据清理~~（2026-11-29 切片 2 已完成）**：已通过纯 fast-forward 将本地 `main`（原 `8197ce9`）与远程默认分支 `origin/main`（原 `3fe93e0`）对齐至 `codex/terminal-return-codex` 最新提交（零历史改写、零强推），并通过 `git worktree prune` 清理 38 个指向已删除 `.tmp/` 目录的 `prunable` worktree 元数据（`git worktree list` 仅保留主工作区）。本地历史分支及仓库根 5 个既有未跟踪目录按本切片不变项原样保留，未做任何删除或修改。
 9. **补齐轻量 GitHub Actions CI 与 Linter**：新增 `.github/workflows/`、`pyproject.toml` / `ruff.toml`，自动运行核心 `pytest` 与 `ruff check`，把现有 235 个测试文件 / 10.6 万行测试资产转化为自动防回归防线。
 10. **构建链与部署方式对齐**：`scripts/build_portable.py` 升级 embeddable Python 版本（当前钉在较老的 `3.12.1`）并补齐下载 zip 的 SHA-256 校验；新增 `requirements.lock` 锁定精确依赖版本避免便携包漂移；更新 `Dockerfile`（从 Python 3.11 升至 3.12+ 并补齐 `talk_runtime` 协同启动，与便携版体验对齐）。
 
 ### 4. 文档瘦身与对外门面细节
 11. **核心入口文档瘦身归档**：`docs/` 下已有 222 份文档，其中 `docs/PROJECT_BRIEF.md`（840 行 / 162 KB）与本文件（648 行 / 142 KB）被历史流水账占满；将旧流水账归档至 `docs/archive/`，两份入口压回约 100 行内以提升人机检索效率。
-12. **更新 `README.md` 两张滞后截图**：替换 `docs/mockups/live/live_main_daylight.png`（旧图中“退出服务”仍在右下角，实际已迁至右上角 header）与 `docs/mockups/live/live_roles_daylight.png`（旧图仍露出已被过滤隐藏的 `Codex 终端 / DSH 终端 / KimiCode 终端`）。
+12. **~~更新 `README.md` 亮色截图~~（2026-11-29 切片 2 已完成）**：使用独立隔离沙箱数据库与离线无头 Chrome 158（`1440×900`）统一重截并替换 `README.md` 引用的全部 3 张亮色截图（`docs/mockups/live/live_main_daylight.png`、`docs/mockups/live/live_tasks_daylight.png`、`docs/mockups/live/live_roles_daylight.png`），统一呈现右上角「退出服务」按钮、含 `Antigravity` 的绿色运行器提示条、`Antigravity` 角色 `Neon` 及全部 `-t` 终端身份过滤后的真实角色列表，且不含任何私有路径、生产数据或凭据。
 
 ### 5. `v0.2+` 高价值功能延伸
 13. **干净机器首启 + 便携包跨版本无痛升级脚本**：支持解压新版便携包后一键保留 `data/` 和 `config/` 升级，并在第二台全新 Windows 上做真实首启实测（可同步产出包含 Antigravity CLI 的新版便携包）。
@@ -34,9 +35,9 @@
 15. **协作效率看板**：基于已有的任务耗时、返工关系链与 90% 换窗记录，增加轻量统计视图（单切片耗时、首轮复核通过率、换窗频次）。
 
 ### 推荐优先落地的 3 项高性价比批次
-1. **分支对齐 + 门面更新**：合并最新分支到 `main` + 替换 `README.md` 两张滞后截图（#8 + #12）；
-2. **离线安全双补齐**：前端 4 个 CDN 库本地化至 `web/vendor/` + `trusted` 模式 `Origin` 同源校验中间件（#1 + #2）；
-3. **自动防回归基建**：轻量 GitHub Actions CI（核心 `pytest` + `ruff`）+ `requirements.lock` + `build_portable.py` SHA-256 校验（#9 + #10）。
+1. **~~分支对齐 + 门面更新（切片 2，已完成）~~**：fast-forward 对齐 `main` / `origin/main` + 清理 38 个 `prunable` worktree + 刷新 `README.md` 3 张亮色截图（#8 + #12）；
+2. **~~离线安全双补齐（切片 1，已完成并人工验收通过）~~**：前端 4 个 CDN 库本地化至 `web/vendor/` + `trusted` 模式 `Origin` 同源校验中间件（#1 + #2）；
+3. **自动防回归基建（下一推荐）**：轻量 GitHub Actions CI（核心 `pytest` + `ruff`）+ `requirements.lock` + `build_portable.py` SHA-256 校验与 `Dockerfile` 对齐（#9 + #10）。
 
 ---
 

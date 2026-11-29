@@ -1,5 +1,25 @@
 # 开发历史 · TALK
 
+## 2026-11-29 17:40 — README 亮色截图刷新与 `main` 默认分支 fast-forward 对齐（切片 2：路线图 #12 + #8）
+
+- 起因：用户确认切片 1（`a2507eb`，CDN 本地化 + `trusted` 同源校验）页面重新打开正常、验收通过，并批准按确认范围执行切片 2（统一刷新 `README.md` 引用的 3 张亮色截图、清理已失效 `prunable` worktree 元数据，并通过纯 fast-forward 将 `main` / `origin/main` 对齐至 `codex/terminal-return-codex`）。
+- 启动角色：Antigravity 会话（按用户明确授权执行隔离截图、worktree 清理、文档更新与分支对齐，搭配独立只读子代理复核）。
+- 完成事项：
+  - **README 亮色截图刷新（#12）**：
+    - 在隔离沙箱目录（`D:\agent-sandbox\readme-screenshots-20261129*`，全程不触碰生产 DB/Key/运行服务；用完移入 `D:\agent-trash\`）使用合成演示数据启动临时 loopback `uvicorn` 与离线无头 Chrome `158.0.8127.37`（`1440×900`、`/?desktop=1`、黑洞代理阻断外网），依次重截并替换 `README.md` 引用的全部 3 张亮色截图：
+      - `docs/mockups/live/live_main_daylight.png`（`1440×900`）：主工作台，右上角展示「本机操作员」+「退出服务」按钮（移除旧版右下角浮动文字），顶部绿色提示条包含 `Codex、KimiCode、WorkBuddy、DSH、Antigravity`，展示 5 条演示任务与进行中详情；
+      - `docs/mockups/live/live_tasks_daylight.png`（`1440×900`）：任务详情与流转视图，展示已完成复核任务、「查看成果 / 查看完整对话」、3 步「分工与流转」与展开的「任务要求」；
+      - `docs/mockups/live/live_roles_daylight.png`（`1440×900`）：角色管理页，验证后端 `_TERMINAL_IDENTITY_IDS` 已过滤全部 5 个 `-t` 终端身份，左侧仅展示「项目设置」+ 4 个受管角色（首屏可见 `K2.8` / `Neon` / `Terra`），右侧选中 `Antigravity` 角色 `Neon`（`Gemini 4 Neon · high`、`启动成功`、思考强度下拉与角色说明，无旧版黄色未声明受管控警告）。
+    - 三张图均已逐张目检，无私有路径、真实用户名、生产任务或任何凭据暴露。
+  - **Git 默认分支对齐与失效 worktree 清理（#8）**：
+    - 执行 `git worktree prune -v` 清理 38 个指向已不存在 `.tmp/` 路径的 `prunable` worktree 元数据，`git worktree list` 收敛为仅主工作区 `D:/claude-test/TALK`；
+    - 核验严格线性祖先关系：`main`（`8197ce9`）→ `origin/main`（`3fe93e0`）→ `codex/terminal-return-codex`（`a2507eb` + 本切片提交），以纯 fast-forward 更新本地 `main` 并同步推送 `origin/codex/terminal-return-codex` 与 `origin/main`（零强制推送、零历史改写、零远程分支删除）。
+- 验证与独立复核：
+  - **独立只读复核（`41744b90-ed43-47f1-b9e6-bb7b472d2668`）**：**`APPROVED`**——逐张视觉核查并二进制解析 3 张 PNG（均为 `1440×900` 8-bit RGB、零 `tEXt`/`zTXt`/`iTXt`/`eXIf` 私有元数据块、无私有路径/凭据/残留右下角退出文案、`-t` 身份全隐藏），核实 `README.md` 3 处引用与路径一致、变更严格限于 6 文件、`.git/worktrees` 已清空、`main → origin/main → HEAD` 为纯 fast-forward 线性链、文本 diff 密钥扫描 0 命中；
+  - `git diff --check -- docs/` 退出码 `0`。
+- 修改文件：`docs/mockups/live/live_main_daylight.png`、`docs/mockups/live/live_tasks_daylight.png`、`docs/mockups/live/live_roles_daylight.png`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
+- 边界与不变项：未改动任何产品源码、测试或 `README.md` 正文；未读取/触碰生产 DB、真实 Key 或运行中的生产服务；未删除本地历史分支；仓库根 5 个既有未跟踪目录（`.codex/`、`.kimi-code/`、`.talk/agents/agent_workbuddy/`、`.workbuddy/`、`Microsoft/`）保持原样未动。
+
 ## 2026-11-29 16:35 — 离线可用与本机安全双补齐（切片 1：4 个 CDN 本地化 + trusted 同源与 Host 绑定校验）
 
 - 起因：用户确认 Antigravity 适配 A–D 与桌面启动器体验修复（`10fe52f`）人工验收全部通过，并批准按推荐方案开工切片 1（路线图 #1 前端 4 个 CDN 静态库本地化 + #2 `trusted` 模式同源校验中间件，继续由当前 Antigravity 会话编码自测 + 独立只读子代理对抗复核）。
