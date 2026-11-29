@@ -1,5 +1,24 @@
 # 开发历史 · TALK
 
+## 2026-11-29 16:35 — 离线可用与本机安全双补齐（切片 1：4 个 CDN 本地化 + trusted 同源与 Host 绑定校验）
+
+- 起因：用户确认 Antigravity 适配 A–D 与桌面启动器体验修复（`10fe52f`）人工验收全部通过，并批准按推荐方案开工切片 1（路线图 #1 前端 4 个 CDN 静态库本地化 + #2 `trusted` 模式同源校验中间件，继续由当前 Antigravity 会话编码自测 + 独立只读子代理对抗复核）。
+- 启动角色：Antigravity 会话（按用户明确授权执行编码自测与收尾，搭配独立只读对抗复核子代理 `f629f0c7-e75a-4fea-a3aa-b07d315044fb`）。
+- 完成事项：
+  - **前端 4 个 CDN 静态库本地化（#1）**：
+    - 下载锁定版本静态资产至 `web/vendor/`：`tailwind.min.css`（`tailwindcss@2.2.19`，MIT）、`highlight-github.min.css` & `highlight.min.js`（`highlight.js@11.11.1`，BSD-3-Clause）、`marked.min.js`（`marked@18.3.0` UMD，MIT）、`purify.min.js`（`dompurify@3.2.7`，MPL-2.0/Apache-2.0）；移除悬空 `sourceMappingURL` 注释并生成 `web/vendor/MANIFEST.json`（记录版本、许可、字节数、上游 URL 与 SHA-256）。
+    - 更新 `web/index.html` 将 5 个 `cdn.jsdelivr.net` 外链替换为本地 `/vendor/*?v=...`，全量 `web/` 前端页面/样式/脚本彻底清零外链 CDN；验证 `scripts/build_portable.py` 白名单复制与 `scan()` 完整包含 `web/vendor/`（含 `MANIFEST.json`）且 0 误报。
+  - **`trusted` 本机免密同源与 Host 绑定防护（#2）**：
+    - 新增 `server/origin_guard.py`：提供严格 RFC 级 `normalize_origin()`（拒绝非 ASCII/控制字符、尾随 `?`/`#`/`\`、空端口/前导零端口、IPv6 zone ID、`Origin: null`、userinfo `@`）、`request_origin()` + `_is_allowed_request_host()`（拦截明文 HTTP 无头 DNS Rebinding 同源 `GET` 及 Python 3.12 `0.0.0.0` / `::` / `::ffff:*` 边界）、`_proxy_public_origin()`（禁止默认 loopback `PUBLIC_URL` 导致 LAN HTTP / 同机跨端口绕过，HTTPS 反代强制要求 `Sec-Fetch-Site: same-origin`）、`_exempt_explicit_key_cli_host_check()`（保持无浏览器头且显式携带 `X-API-Key` 的 CLI/MCP 兼容并严格排除非 Key 鉴权路由）、以及纯 ASGI 中间件 `TrustedOriginMiddleware`（覆盖 HTTP `/api/*`、`/mcp`、非安全方法返回 `403`，WebSocket `/ws` 在 `accept()` 前关闭 `4003`/HTTP `403`，不缓冲 SSE 流）。
+    - `server/main.py` 将 `TrustedOriginMiddleware` 置于 `RequestLoggingMiddleware` 内侧（保留 `403` 请求日志与 `X-TALK-Request-ID`）并在 `websocket_endpoint` 增加纵深防御；`server/routes/local_shutdown.py` 显式启用 `is_trusted_origin_allowed(request, allow_public_url=False)`（绝不接受 `PUBLIC_URL` 回退）。
+  - **测试与验证**：
+    - 新增 `tests/test_origin_guard.py` 与 `tests/test_vendor_offline_assets.py`；
+    - 10 套 pytest 回归（`test_origin_guard` / `test_vendor_offline_assets` / `test_auth_trusted` / `test_local_shutdown` / `test_local_workspaces` / `test_websocket::WebSocketTests` / `test_build_portable` / `test_members_auth` / `test_boot_status` / `test_mcp_http`）**104 passed, 69 subtests passed, 0 failed**（注：`test_websocket.py::ObserverWebSocketTests` 4 例为 2026-11-06 强制工作区 `project_id` 既有历史夹具失败，与本切片无关）；核心 3 套 Node UI 套件（`workspace_ui` / `workspace_runner_onboarding_ui` / `conversation_observer_ui`）**64 pass, 0 fail**；`git diff --check` 退出码 `0`。
+    - **真实断外网 Chrome 158 离线渲染 E2E**：以 `--proxy-server=http://127.0.0.1:1 --proxy-bypass-list=127.0.0.1` 物理阻断一切外网后加载主页，实测 `tailwindRules=6565`、`hljsCssRules=17`、`bodyDisplay="flex"`、`externalRes=[]`、`marked.parse` + `DOMPurify.sanitize`（XSS `onerror` 清除）+ `hljs.highlightElement` 着色与同源 WebSocket 全部正常。
+    - **独立只读对抗复核（`f629f0c7-e75a-4fea-a3aa-b07d315044fb`）**：首审指出默认 `PUBLIC_URL` LAN/跨端口绕过（P1）及 4 项 P2 → 返修第 2 轮定位明文 HTTP 无头 DNS Rebinding `GET`（P1）与 `0.0.0.0` Day（P2）→ 集中收紧并全量内省 `main.app` 全部路由依赖后，第 3 轮定向复验 **`APPROVED`**。
+- 修改文件：`server/origin_guard.py`、`server/main.py`、`server/routes/local_shutdown.py`、`web/index.html`、`web/vendor/*`（5 资产 + `MANIFEST.json`）、`tests/test_origin_guard.py`、`tests/test_vendor_offline_assets.py`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
+- 未验证 / 边界：未重启用户生产 TALK 服务；待用户下次重启后正常使用即可自动生效；未重新构建 `v0.1.0` 便携包（但已通过 `build_portable` 复制与 `scan()` 自动化验证）。
+
 ## 2026-11-25 23:45 — 桌面启动器体验修复：Chrome 托盘自动退出与 MCP 接入告警/日志修复
 
 - 起因：用户实机启动 TALK 反馈两项问题：① 启动加载页提示“启动配置存在问题，请查看 `logs/launcher/`”；② 每次关闭 TALK 或退出服务后，右下角任务栏 Chrome 托盘图标不自动退出，再次双击 TALK 图标弹窗提示“已经在运行”。用户确认按方案 A+B 修复，并授权由当前 Antigravity 会话编码自测 + 独立只读子代理对抗复核。

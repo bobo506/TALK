@@ -1,0 +1,54 @@
+{
+  "assets": [
+    {
+      "file": "tailwind.min.css",
+      "package": "tailwindcss",
+      "version": "2.2.19",
+      "license": "MIT",
+      "source_url": "https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css",
+      "bytes": 2934019,
+      "sha256": "b6ad97402eddb903e7a5d7a73ee47a679204efbdda4521a391cbad9df509b932",
+      "stripped_source_map_comment": false
+    },
+    {
+      "file": "highlight-github.min.css",
+      "package": "highlight.js",
+      "version": "11.11.1",
+      "license": "BSD-3-Clause",
+      "source_url": "https://cdn.jsdelivr.net/npm/highlight.js@11.11.1/styles/github.min.css",
+      "bytes": 1309,
+      "sha256": "3a9a5def8b9c311e5ae43abde85c63133185eed4f0d9f67fea4b00a8308cf066",
+      "stripped_source_map_comment": false
+    },
+    {
+      "file": "marked.min.js",
+      "package": "marked",
+      "version": "18.3.0",
+      "license": "MIT",
+      "source_url": "https://cdn.jsdelivr.net/npm/marked@18.3.0/lib/marked.umd.js",
+      "bytes": 55495,
+      "sha256": "683fa5bc767441411e86cbd648be90d03c9670bfbc859a1f1bace36731de6e32",
+      "stripped_source_map_comment": true
+    },
+    {
+      "file": "purify.min.js",
+      "package": "dompurify",
+      "version": "3.2.7",
+      "license": "MPL-2.0 OR Apache-2.0",
+      "source_url": "https://cdn.jsdelivr.net/npm/dompurify@3.2.7/dist/purify.min.js",
+      "bytes": 22598,
+      "sha256": "066c107e73eed29021a1ed21cbf5bf67e83c8154704113db42fb819095158b0f",
+      "stripped_source_map_comment": true
+    },
+    {
+      "file": "highlight.min.js",
+      "package": "highlight.js",
+      "version": "11.11.1",
+      "license": "BSD-3-Clause",
+      "source_url": "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js",
+      "bytes": 127496,
+      "sha256": "c4a399dd6f488bc97a3546e3476747b3e714c99c57b9473154c6fb8d259b9381",
+      "stripped_source_map_comment": false
+    }
+  ]
+}

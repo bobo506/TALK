@@ -5,11 +5,12 @@
 > **背景**：2026-11-24 用户对 TALK 做全面体检后决定重启演进——优先完成 **Antigravity CLI 适配（Neon / Carbon / Hydrogen）**，随后按优先级逐项落实体检中识别出的改进空间。以下改进项**仅作登记与排序参考，不构成自动开工授权**；每项启动前须先明确目的、范围、不变项与验收标准并获确认。
 
 ### 0. 已完成前置项
-- **Antigravity CLI 适配（切片 A–D，已完成并推送 `origin/codex/terminal-return-codex`：`4954e36` / `34bf051` / `4b1dab0` / `e2601c9`）**：发起侧 MCP 自动接入（`~/.gemini/config/mcp_config.json`）与 `agent:antigravity-t` 身份过滤、`agy` 原生执行通道 + 3 模型/思考强度硬约束（Carbon 严格 3 档 `low/medium/high`，Neon/Hydrogen 4 档）、受管角色宿主与 `talk_runtime` 动态托管/恢复/删除/工作台引导、独立沙箱实机端到端验收（`agy 1.5.17`）、受管宿主代理透传与诊断日志脱敏修复、以及 `README.md` / `USER_MANUAL.md` 同步。当前待用户自行重启 TALK 完成页面人工验收。
+- **Antigravity CLI 适配（切片 A–D，`4954e36` / `34bf051` / `4b1dab0` / `e2601c9`）与桌面启动器体验修复（`10fe52f`）**：发起侧 MCP 自动接入（`~/.gemini/config/mcp_config.json`）与 `agent:antigravity-t` 身份过滤、`agy` 原生执行通道 + 3 模型/思考强度硬约束、受管角色宿主与全生命周期、代理透传与日志脱敏、Chrome 托盘自动退出与 MCP 脱敏诊断日志。**2026-11-29 用户确认实机人工验收全部通过**。
+- **离线可用 + 本机安全双补齐（切片 1，2026-11-29 已完成并独立对抗复核 `APPROVED`）**：见下方 #1、#2。
 
 ### 1. 安全与“本地优先”体验（最高性价比）
-1. **前端 4 个 CDN 静态库本地化（`web/vendor/`）**：`web/index.html` 当前外链 `cdn.jsdelivr.net` 的 Tailwind CSS、highlight.js、DOMPurify 与未锁定版本的 `marked`（均无 SRI 校验），纯内网/断网或 CDN 波动时样式崩坏且存在供应链风险。将上述静态资产直接 vendor 到 `web/vendor/` 随便携包分发，实现真正离线可用。
-2. **`trusted` 本机免密模式补齐 `Origin` / `Sec-Fetch-Site` 同源校验**：`server/auth.py` 与 `server/routes/local_shutdown.py` 对本机 `127.0.0.1` 免 Key 请求直接赋予 `human:operator` 权限，但缺少 `Origin` 校验，存在本机访问恶意网页触发 `/api/local/shutdown` 停服或跨站劫持 `ws://127.0.0.1:8000/ws` 的风险。新增轻量同源校验中间件（存在 `Origin` 时须匹配本机/配置源，否则 `403`）。
+1. **~~前端 4 个 CDN 静态库本地化（`web/vendor/`）~~（2026-11-29 已完成，独立对抗复核 `APPROVED`）**：`web/index.html` 全部 5 个外链静态资产（Tailwind `2.2.19`、highlight.js `11.11.1` CSS+JS、marked `18.3.0` UMD、DOMPurify `3.2.7`）已锁定版本本地化至 `web/vendor/` 并附 `MANIFEST.json`（SHA-256 与许可清单），移除悬空 `sourceMappingURL`，`build_portable.py` 打包扫描通过，真实 Chrome 158 物理断外网实测渲染/XSS 清洗/代码高亮全部正常（0 外网请求）。
+2. **~~`trusted` 本机免密模式补齐 `Origin` / `Sec-Fetch-Site` 同源校验~~（2026-11-29 已完成，独立对抗复核 `APPROVED`）**：新增 `server/origin_guard.py` 纯 ASGI 中间件 `TrustedOriginMiddleware`（覆盖 HTTP `/api/*`、`/mcp`、非安全方法与 `/ws` 握手前 `4003`/HTTP `403` 拒绝）及 `server/routes/local_shutdown.py`、`server/main.py` 纵深防御，支持严格 `Origin` / `Sec-Fetch-Site` 同源校验、Host 绑定（拦截明文 HTTP DNS Rebinding 与 `0.0.0.0` Day）与反代 `PUBLIC_URL` 严格边界，不影响无浏览器头的 CLI/MCP/SDK 与 `key` 模式。
 3. **API Key 库内哈希存储与 HTTP MCP 进程内直调（长期安全加固）**：消除 `server/auth.py` 对 `members.api_key` 的明文存/查及 `server/routes/mcp.py` 经 loopback HTTP 转发明文 Key 的链路，逐步演进为进程内直调服务层 + 库内 Key 哈希校验。
 
 ### 2. 架构与代码可维护性（结构债治理）

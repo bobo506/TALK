@@ -22,6 +22,13 @@ from starlette.concurrency import run_in_threadpool
 
 from server.auth import OPERATOR_ID, ensure_local_operator, resolve_transport_member
 import server.db as db
+from server.origin_guard import (
+    FORBIDDEN_ORIGIN_DETAIL,
+    TrustedOriginMiddleware,
+    WS_CLOSE_FORBIDDEN_ORIGIN,
+    is_trusted_origin_allowed,
+    requires_trusted_origin_check,
+)
 from server.conversation_access import is_conversation_observer
 from server.db import (
     FILE_RETENTION_DAYS,
@@ -358,6 +365,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="TALK", version="0.1.0", lifespan=lifespan)
+# Placed inside RequestLoggingMiddleware so blocked 403 responses still get logged with request IDs.
+app.add_middleware(TrustedOriginMiddleware)
 app.add_middleware(RequestLoggingMiddleware)
 
 
@@ -523,6 +532,9 @@ async def websocket_endpoint(
     token: str | None = Query(None),
 ):
     """WebSocket connection authenticated by source and optional token."""
+    if requires_trusted_origin_check(ws) and not is_trusted_origin_allowed(ws):
+        await ws.close(code=WS_CLOSE_FORBIDDEN_ORIGIN, reason=FORBIDDEN_ORIGIN_DETAIL)
+        return
     with Session(engine) as session:
         member = resolve_transport_member(token, ws.client.host if ws.client else None, session)
 

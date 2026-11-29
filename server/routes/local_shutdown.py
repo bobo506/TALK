@@ -13,6 +13,7 @@ import server.db as db
 from server.auth import OPERATOR_ID, is_trusted_host, resolve_transport_member
 from server.db import get_session
 from server.models import AgentTask
+from server.origin_guard import is_trusted_origin_allowed
 
 router = APIRouter()
 
@@ -26,7 +27,7 @@ def shutdown(request: Request, session: Session = Depends(get_session)):
         loopback = False
     trusted_host = '127.0.0.1' if host == 'testclient' else host
     if (not loopback or db.AUTH_MODE != 'trusted' or not is_trusted_host(trusted_host)
-            or 'x-api-key' in request.headers):
+            or 'x-api-key' in request.headers or not is_trusted_origin_allowed(request, allow_public_url=False)):
         raise HTTPException(403, 'forbidden')
     member = resolve_transport_member(None, trusted_host, session)
     if member is None or member.id != OPERATOR_ID or member.kind != 'human' or member.disabled_at is not None:
