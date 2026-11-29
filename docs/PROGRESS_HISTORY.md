@@ -1,5 +1,23 @@
 # 开发历史 · TALK
 
+## 2026-11-29 18:00 — 核心入口文档瘦身与历史归档（切片 3：路线图 #11）
+
+- 起因：用户确认仅执行路线图 `#11`（核心入口文档瘦身归档），暂不做 `#9/#10`（CI 与构建链对齐）及 `#3/#5/#6`（底层安全/迁移/并发改造），以降低后续新会话读取入口文档的上下文成本且保持零代码改动风险。
+- 启动角色：Antigravity 会话（按用户明确授权执行文档归档与精简重写，搭配独立只读复核子代理核查）。
+- 完成事项：
+  - **历史原文无损归档至 `docs/archive/`**：
+    - 新增 `docs/archive/PROJECT_BRIEF_HISTORY_20261023.md`：完整保留原 `docs/PROJECT_BRIEF.md` 全部 840 行历史正文，程序化无损改写 324 处相对 Markdown 链接以适配 `docs/archive/` 路径；
+    - 新增 `docs/archive/DEVELOPMENT_ROADMAP_HISTORY_20261118.md`：完整保留原 `docs/spec/DEVELOPMENT_ROADMAP.md` 第 44–689 行（646 行）全部历史待办与阶段决策流水账，程序化无损改写 64 处相对 Markdown 链接。
+  - **两份核心入口精简重写（均压回百行内且与当前代码现实一致）**：
+    - `docs/PROJECT_BRIEF.md`（原 840 行 / 161.8 KB → 精简版 68 行 / 7.2 KB）：更新至当前实际技术栈（Python 3.12、`web/vendor/` 0 CDN 本地化、`server/origin_guard.py` 同源防护、5 运行器含 Antigravity CLI、Chrome 托盘自动退出与 `-t` 身份隐藏）、目录结构、公共依赖提醒、11 份 `MODULE_*.md` 索引及归档入口；
+    - `docs/spec/DEVELOPMENT_ROADMAP.md`（原 689 行 / 147.6 KB → 精简版 51 行 / 5.7 KB）：收拢为 2026-11 体检项状态总览（已完成 / 本轮评估暂不做 `#3,#5,#6,#9,#10` / 远期可选备忘）、长期已定产品边界与归档链接。
+- 验证与独立复核：
+  - Markdown 本地相对链接脚本核查：`docs/PROJECT_BRIEF.md`（22 处）、`docs/spec/DEVELOPMENT_ROADMAP.md`（6 处）、`docs/archive/PROJECT_BRIEF_HISTORY_20261023.md`（326 处）、`docs/archive/DEVELOPMENT_ROADMAP_HISTORY_20261118.md`（84 处）及 `AGENTS.md` 全部 **0 断链**；
+  - `git diff --check -- docs/` 通过；
+  - **独立只读复核（`061fad06-2d2e-4658-b0d7-0a149ff8dbdf`）**：**`APPROVED`**——逐行比对确认 `840/840` 行与 `646/646` 行历史正文 100% 无损保留（0 非链接差异）、5 份文档共 451 处本地链接 0 断链且归档改写目标与原 `HEAD` 完全一致、全部 15 项路线图条目与技术栈/提交号/代码路径核对准确、变更仅限 6 文件、空白与密钥扫描 0 命中。
+- 修改文件：`docs/PROJECT_BRIEF.md`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/archive/PROJECT_BRIEF_HISTORY_20261023.md`、`docs/archive/DEVELOPMENT_ROADMAP_HISTORY_20261118.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
+- 边界与不变项：未改动任何代码、配置或测试；未删除任何历史信息；`AGENTS.md` 入口路径不变；未触碰生产服务/DB/Key、本地历史分支及仓库根 5 个既有未跟踪目录。
+
 ## 2026-11-29 17:40 — README 亮色截图刷新与 `main` 默认分支 fast-forward 对齐（切片 2：路线图 #12 + #8）
 
 - 起因：用户确认切片 1（`a2507eb`，CDN 本地化 + `trusted` 同源校验）页面重新打开正常、验收通过，并批准按确认范围执行切片 2（统一刷新 `README.md` 引用的 3 张亮色截图、清理已失效 `prunable` worktree 元数据，并通过纯 fast-forward 将 `main` / `origin/main` 对齐至 `codex/terminal-return-codex`）。
