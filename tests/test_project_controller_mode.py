@@ -1030,6 +1030,18 @@ class ControllerModeToolTests(RouteTestCase):
             upper_custom["command"],
             "python -B -X utf8 -m scripts.talk_wait_task --task-id 92 --base-url http://127.0.0.1:18080 --member-id agent:antigravity-t",
         )
+        codex_cmd = initiator_wait_plan(
+            controller_mode_summary(
+                {"project_id": "p", "controller_mode": "active", "controller_mode_version": 2}
+            ),
+            93,
+            member_id="agent:codex-t",
+            base_url="http://127.0.0.1:8000",
+        )
+        self.assertEqual(
+            codex_cmd["command"],
+            "python -B -X utf8 -m scripts.talk_wait_task --task-id 93 --member-id agent:codex-t --notify-codex --detach",
+        )
 
     def test_tool_surface_unchanged_and_description_documents_wait_semantics(self):
         self.assertEqual(len(TOOL_SCHEMAS), 10)

@@ -610,6 +610,8 @@ def initiator_wait_plan(
             )
             if safe_agent:
                 parts.append(f"--member-id {safe_agent}")
+                if safe_agent == "agent:codex-t":
+                    parts.append("--notify-codex --detach")
             else:
                 parts.append("--key-file <调用者自己的 Key 文件>")
             command = " ".join(parts)

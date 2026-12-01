@@ -1,5 +1,27 @@
 # 开发历史 · TALK
 
+## 2026-12-01 21:38 — 主动模式切片 B：Codex 桌面 App 0-token 脱离后台等待与 `codex queue` 自动唤醒适配
+
+- 起因：在切片 A（`f8846be`，Antigravity 桌面应用主动模式）完成后，用户确认进入切片 B，打开 Codex 桌面 App 新测试对话配合完成唤醒探针与端到端适配，从而覆盖用户的三大日常发起端（DSH 桌面端 + Antigravity 桌面应用 + Codex 桌面 App）。
+- 启动角色：Antigravity 会话（按用户明确授权执行探针、编码自测与隔离实机唤醒验证，搭配独立只读复核子代理核查）。
+- 实机探针结论（Codex 桌面 App `OpenAI.Codex_26.1120.6357.0`，内置 `codex-cli 0.171.0-alpha.13.2`）：
+  - Codex 原生 `exec_command` 后台命令退出不会自动开启新回合，但桌面 App 每次 shell 调用均自动注入 `CODEX_THREAD_ID` 与 `CODEX_APP_RUNTIME_CLI_PATH`（指向桌面自带 `codex.exe`）；
+  - 实机向用户打开的空白测试对话调用 `<codex.exe> queue --thread <CODEX_THREAD_ID> --message "..."`（不传 `--resume`），返回 `exit=0` 且空闲中的 Codex 桌面 App 对话立即自动醒来并回复 `OK`；
+  - 同期确认 Codex 默认 `workspace` 沙箱带 `CODEX_SANDBOX_NETWORK_DISABLED=1`，等待命令需放行本机网络/非沙箱审批。
+- 完成事项：
+  - **`scripts/talk_wait_task.py` 新增 Codex 唤醒与脱离后台等待通道**：
+    - 新增 `--notify-codex`、`--notify-codex-thread`（默认读 `CODEX_THREAD_ID`，严格校验防 `-` 选项注入/路径段/控制字符）、`--codex-bin`（优先级 `--codex-bin` > `CODEX_APP_RUNTIME_CLI_PATH` > `PATH`，强制绝对路径、拒绝符号链接/联接且基名限 `codex`/`codex.exe`/`codex.cmd`）与 `--detach`；
+    - `--detach` 强制要求指定唤醒通道（`detach_requires_notify`），执行前先做一次 `fetch_task` 预检：命中 `CODEX_SANDBOX_NETWORK_DISABLED=1` 网络受阻立即报错 `sandbox_network_disabled` 且不派生孤儿进程；若预检瞬间任务已终态/待澄清则直接同步返回且不重复入队；否则以 Windows `CREATE_BREAKAWAY_FROM_JOB`（拒绝时自动回退）+ `CREATE_NO_WINDOW` 脱离派生后台轮询进程（子进程不带 `--detach`、不向 argv 泄露 `TALK_API_KEY`），立即输出 `TALK_WAIT_DETACHED` 并退出 `0`；
+    - 后台轮询到 `done / attention / timeout / error` 时，以 `shell=False` 纯列表 `argv` 调用 `<codex> queue --thread <id> --message <单行脱敏摘要>`（绝不传 `--resume`、剔除 Windows `.cmd` 元字符、绝不含 Key），失败或会话已关闭时仅记脱敏错误并退出回退被动；同时补齐 `task_id` / `interval` / `timeout` / `request_timeout` 有限正数校验。
+  - **`bridges/talk_task_tools.py` 派发命令衔接**：`initiator_wait_plan()` 对 `agent:codex-t` 发起者自动追加 `--notify-codex --detach`。
+  - **隔离沙箱实机脱离唤醒 E2E**：启动独立沙箱 TALK 服务（不碰生产 DB/Key/服务；用完移入 `D:\agent-trash\20261201-codex-active-e2e`），真实 `talk_delegate_task`（`agent:codex-t`）返回带 `--notify-codex --detach` 命令 → 执行后 `0.27s` 脱离返回 `TALK_WAIT_DETACHED`（PID `1548` 存活）→ 6s 后翻终态 → 脱离进程自动检测终态、投递真实 `codex.exe queue` 唤醒消息并在 `4.0s` 内干净退出（0 残留进程）。
+  - **文档同步**：更新 `AGENTS.md`、`docs/guides/TERMINAL_MCP.md`、`docs/guides/USER_MANUAL.md`、`README.md`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`（仅将三大桌面端标为已验证，Codex CLI 纯终端 / `agy` CLI / KimiCode / WorkBuddy 仍明确标注未验证）。
+- 测试与独立复核：
+  - 新增 `CodexWakeupAndDetachTests`（`tests/test_talk_wait_task.py`）与 `agent:codex-t` 命令生成断言（`tests/test_project_controller_mode.py`）；
+  - 独立只读对抗复核（`1fd0a51c-142f-490a-a305-cb12575b8ad4`）：首审指出 2×P1（测试样本中夹带真实会话 UUID、`--key-file ""` 回退环境变量却向脱离子进程传 CWD）、2×P2（`resolve_codex_bin` 泄漏宿主 `PATH` 与基名白名单后置、`USER_MANUAL.md` 第 12 节版本边界未同步）及 `wait_for_task` 有限值守卫 Minor → 集中返修并补全对抗回归后，第 2 轮定向复验 **`APPROVED`**（独立复跑 `test_talk_wait_task` + `ControllerModeToolTests` + `test_talk_task_tools` **75 passed, 59 subtests passed**，21/21 对抗探针通过）。
+- 修改文件：`scripts/talk_wait_task.py`、`bridges/talk_task_tools.py`、`tests/test_talk_wait_task.py`、`tests/test_project_controller_mode.py`、`AGENTS.md`、`docs/guides/TERMINAL_MCP.md`、`docs/guides/USER_MANUAL.md`、`README.md`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
+- 边界与未验证：未改动任务状态机/数据库/权限；未碰生产 TALK 服务/DB/Key；未验证 Codex CLI 纯命令行 TUI 与 `agy` CLI。
+
 ## 2026-12-01 20:50 — 主动模式切片 A：Antigravity 桌面应用 0-token 后台自动唤醒与 `talk_wait_task` 通用化
 
 - 起因：用户提出将主动模式从 DSH 扩展适配至 Antigravity 桌面应用与 Codex 桌面 App，并确认按「切片 A（Antigravity 桌面应用 + `talk_wait_task` 通用化）→ 切片 B（Codex 桌面 App 探针与适配）」顺序串行推进。

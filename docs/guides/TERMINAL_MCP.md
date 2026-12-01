@@ -79,33 +79,42 @@
 
 接入/复核包至少列明：实际终端版本和入口、`T`配置来源/单位/是否已重载、显式`W`与余量、工具目录和身份核验、正常到期/命中/API错误的分类、取消与同连接后续查询边界。代码层可用假时钟/假HTTP与隔离服务验证；真实宿主调用能否在`T`内返回、重连后工具目录是否刷新，应提供真实终端证据。未验证项明确登记，不要求为验证制造生产侧长等待/真实任务，也不能把代码或模板测试冒充宿主验收。
 
-### 程序轮询 + 完成通知（DSH 桌面端 2026-11-04 已验；Antigravity 桌面应用 2026-12-01 已验）
+### 程序轮询 + 完成通知（DSH 桌面端 2026-11-04 已验；Antigravity 桌面应用与 Codex 桌面 App 2026-12-01 已验）
 
-**触发条件（2026-11-04 起由项目调度模式控制）**：派发前读 `talk_list_agents` 的 `controller_mode.requested_mode`，或直接用 `talk_delegate_task` 响应里的 `initiator_wait`（派发瞬间求值）。项目保存为“主动”、且当前终端具备后台任务完成通知时，派发后按本节自动等待；项目为“被动”（默认）、模式读不到、或终端没有通知能力时，派发后结束本轮，由操作人告知任务结果后再取件，不得假装仍在等待。例外：操作人当场明确要求等待可覆盖模式；“不用跟”或等人工验收的里程碑按被动处理并说明。
+**触发条件（2026-11-04 起由项目调度模式控制）**：派发前读 `talk_list_agents` 的 `controller_mode.requested_mode`，或直接用 `talk_delegate_task` 响应里的 `initiator_wait`（派发瞬间求值）。项目保存为“主动”、且当前终端具备后台唤醒能力时，派发后按本节自动等待；项目为“被动”（默认）、模式读不到、或终端没有唤醒能力时，派发后结束本轮，由操作人告知任务结果后再取件，不得假装仍在等待。例外：操作人当场明确要求等待可覆盖模式；“不用跟”或等人工验收的里程碑按被动处理并说明。
 
-长等待不再依赖同步阻塞；在支持“后台任务完成通知”的终端里，把轮询放进后台 job：
+长等待不再依赖同步阻塞；按不同终端能力启动后台轮询：
 
 ```powershell
-# 推荐（2026-12-01 起支持 --member-id，自动按 TALK_KEYS_DIR / TALK_HOME\data\keys / ~/.talk/keys 安全查 Key，拒绝符号链接）：
+# DSH 桌面端 / Antigravity 桌面应用（放入终端原生后台 job）：
 python -B -X utf8 -m scripts.talk_wait_task --task-id <id> --member-id agent:antigravity-t --interval 15 --timeout 3600
+
+# Codex 桌面 App（在放行本机回环网络/非沙箱模式下运行，立即脱离返回 TALK_WAIT_DETACHED）：
+python -B -X utf8 -m scripts.talk_wait_task --task-id <id> --member-id agent:codex-t --notify-codex --detach --interval 15 --timeout 3600
 
 # 或显式指定仓库外密钥文件（最高优先级）：
 python -B -X utf8 -m scripts.talk_wait_task --task-id <id> --key-file "$env:USERPROFILE\.talk\agent-deepseek.key" --interval 15 --timeout 3600
 ```
 
 - 工具只读 `GET /api/tasks/{id}`，不领取、不完成、不取消任务；服务地址按 `--base-url` > `TALK_BASE_URL` > `http://127.0.0.1:8000` 解析（仅允许无凭据的 `http`/`https`）。Key 解析顺序：`--key-file` 与 `--member-id` 互斥（均优先于环境变量），其次 `TALK_API_KEY`、`TALK_WAIT_KEY_FILE`；Key 绝不进命令行、不打印、不落日志。设置 `TALK_KEYS_DIR` 时严格锁定该目录，不回退用户主目录。
-- 输出单行 `TALK_TASK_DONE task=… status=… workflow=… result=… elapsed=…s`；超时输出 `TALK_TASK_TIMEOUT`，错误输出 `TALK_TASK_ERROR`。退出码：0=已到终态、1=超时（**检查点，不是任务失败**）、2=等待错误（含 Key 配置错误）、3=需要人工动作、64=用法错误。
+- 输出单行 `TALK_TASK_DONE task=… status=… workflow=… result=… elapsed=…s`；超时输出 `TALK_TASK_TIMEOUT`，错误输出 `TALK_TASK_ERROR`；脱离启动成功输出 `TALK_WAIT_DETACHED task=… pid=… notify=codex thread=…`。退出码：0=已到终态或已成功脱离后台等待、1=超时（**检查点，不是任务失败**）、2=等待错误（含 Key/沙箱禁网/Codex 线程缺失等配置错误）、3=需要人工动作、64=用法错误。
 - **Windows PowerShell 5.1 退出码折叠注意（2026-12-01 实测定位）**：PowerShell 5.1 执行多段命令（如 `;` 拼接）默认会把 `3`/`2`/`64` 等全部非零退出码折叠为 `1`。因此唤醒后必须优先按**单行输出前缀**（`TALK_TASK_DONE` / `TALK_TASK_ATTENTION` / `TALK_TASK_TIMEOUT` / `TALK_TASK_ERROR`）分类处理，或在命令末尾显式追加 `; exit $LASTEXITCODE`。
-- 待澄清或需人工决策时输出单行 `TALK_TASK_ATTENTION task=… status=… workflow=… reason=<clarification|decision> elapsed=…s`；退出码 3（PowerShell 下可能折叠为 1）不表示交付完成。发起者读取任务和 Hall 问题，能回答时通过 `talk_reply_task` 的 `submit_clarification_answer` 在同一任务答复，答完重新启动等待 job；不能回答时转给操作人。不要新建任务，也不要当成交付。`--json` 的 `outcome` 为 `done`、`attention`、`timeout` 或 `error`，`reason` 仅在 attention 时为 `clarification` 或 `decision`，其余为 null。
-- 用法：后台 job 启动它后**结束回合**；job 完成会触发终端通知，发起者再醒来取件。等待期间不调用模型，成本只落在通知后的取件回合。
+- 待澄清或需人工决策时输出单行 `TALK_TASK_ATTENTION task=… status=… workflow=… reason=<clarification|decision> elapsed=…s`；退出码 3（PowerShell 下可能折叠为 1）不表示交付完成。发起者读取任务和 Hall 问题，能回答时通过 `talk_reply_task` 的 `submit_clarification_answer` 在同一任务答复，答完重新启动等待 job；不能回答时转给操作人。不要新建任务，也不要当成交付。`--json` 的 `outcome` 为 `done`、`attention`、`timeout`、`detached` 或 `error`，`reason` 仅在 attention 时为 `clarification` 或 `decision`，其余为 null。
+- 用法：启动后台轮询（或 `--detach` 返回 `TALK_WAIT_DETACHED`）后**结束回合**；终态/澄清/检查点触发终端通知或 `codex queue` 唤醒后，发起者再醒来取件。等待期间不调用模型，成本只落在通知后的取件回合。
 - **2026-11-04 DSH 桌面端 POC**：任务 417 等待 231 秒一次等到终态；另测 420 秒单次阻塞等待未被截断；90 秒哑任务结束后自动唤醒空闲会话（无轮询回合）。
 - **2026-12-01 Antigravity 桌面应用（Antigravity 2.0）POC 与预算核对**：
   - 官方 MCP 默认单工具超时 `timeoutSeconds=180`（连接 `300` 秒），仅用于普通 MCP 存活检测，不用于长等待；
   - 主动等待使用 Antigravity 原生 `run_command`（`WaitMsBeforeAsync=500`、`IsDaemon=false`、`NotificationTimeoutSeconds=3600`）后台运行 `scripts.talk_wait_task` 后立即结束回合，等待期 0 模型调用；
   - 隔离沙箱实机 E2E（独立 loopback 服务 + `TALK_KEYS_DIR` 隔离密钥，未碰生产 DB/Key/服务）：真实 `talk_delegate_task` 返回 `--base-url ... --member-id agent:antigravity-t`，3 条并发后台任务在会话空闲后全部自动唤醒——终态命中（`TALK_TASK_DONE`，退出码 `0`，15s）、待澄清（`TALK_TASK_ATTENTION ... reason=clarification`，15s，同时实测确认 PowerShell 5.1 折叠退出码 `3→1`）、短检查点超时（`TALK_TASK_TIMEOUT`，10s）。
-- 预算与检查点：客户端 MCP 超时（DSH 65 秒、Antigravity 默认 180 秒）只用于普通 MCP 调用存活检测；本机制不使用该超时。单次 job 默认 `--timeout` 为 **3600 秒（1 小时检查点）**，不是任务总时限。到时未终态时发起者必须醒来核对：任务状态、领取/心跳、执行进程 CPU 时间与工作集增量、TCP 连接与输出增长；**心跳只是租约续期，不能证明有产出**。有活动但未完成→重启 job 继续等；**零活动必须持续**（建议 ≥10–15 分钟 CPU/内存均不增长、且无新输出/产物）才按最小范围终止卡住的执行进程，任务记 failed/blocked，报告用户定夺，不自动重派；刚有产出（刚写文件、刚有 CPU/内存增量）时即使当前采样为 0，也先重启等待，不得立即终止。轮询间隔 10–30 秒。
-- 未适配终端：Antigravity CLI（`agy 1.5.17`）、Codex、KimiCode、WorkBuddy 尚未完成独立端到端适配，仍按各自能力或默认被动；不得把 DSH / Antigravity 桌面应用结果外推。
-- 回退：会话关闭或进程退出后通知丢失，按被动处理、不补造；等待期间不挂 active goal（或按项目要求暂停），避免 goal 自动轮次与通知叠加。
+- **2026-12-01 Codex 桌面 App（内置 `codex-cli 0.171.0-alpha.13.2`）POC 与安全边界**：
+  - Codex 原生 `exec_command` 后台命令退出不会自动开启新回合，但 Codex 桌面 App 在每次 shell 调用中注入 `CODEX_THREAD_ID` 与 `CODEX_APP_RUNTIME_CLI_PATH`（指向桌面自带 `codex.exe`）；
+  - 主动等待使用 `scripts.talk_wait_task ... --member-id agent:codex-t --notify-codex --detach`（`talk_delegate_task` 对 `agent:codex-t` 自动拼出该命令）：预检一次 `GET /api/tasks/{id}`（若已终态/待澄清直接同步返回且不重复入队；若命中 `CODEX_SANDBOX_NETWORK_DISABLED=1` 禁网沙箱立即报错 `sandbox_network_disabled` 且不派生孤儿进程），随后以 Windows `CREATE_BREAKAWAY_FROM_JOB`（拒绝时自动回退）+ `CREATE_NO_WINDOW` 脱离后台轮询并立即退出返回 `TALK_WAIT_DETACHED`，会话结束本轮（0 token 等待）；
+  - 后台轮询到 `done / attention / timeout / error` 时，以 `shell=False` 纯列表 `argv` 调用 `<codex.exe> queue --thread <CODEX_THREAD_ID> --message "<单行脱敏摘要>"`（绝不传 `--resume`，不复活已关闭会话；可执行文件校验绝对路径、非符号链接/联接且基名限 `codex`/`codex.exe`/`codex.cmd`；消息剔除 `.cmd` 元字符且绝不含 Key）；
+  - 隔离沙箱实机验证：实测 `codex.exe queue --thread` 自动唤醒空闲 Codex 桌面 App 测试对话并回复 `OK`；隔离沙箱 E2E 经真实 `talk_delegate_task` 派发 → `0.27s` 脱离返回（`TALK_WAIT_DETACHED`）→ 6s 后翻终态 → 脱离轮询进程自动投递 `codex queue` 并干净退出（0 残留进程）。
+  - 注意：Codex 桌面 App 默认 `workspace` 沙箱带 `CODEX_SANDBOX_NETWORK_DISABLED=1`，执行 `--notify-codex --detach` 需放行网络/非沙箱审批（仅在派发主动等待时执行一次，立即返回）。
+- 预算与检查点：客户端 MCP 超时（DSH 65 秒、Antigravity 默认 180 秒、Codex 按宿主配置）只用于普通 MCP 调用存活检测；本机制不使用该超时。单次 job 默认 `--timeout` 为 **3600 秒（1 小时检查点）**，不是任务总时限。到时未终态时发起者必须醒来核对：任务状态、领取/心跳、执行进程 CPU 时间与工作集增量、TCP 连接与输出增长；**心跳只是租约续期，不能证明有产出**。有活动但未完成→重启 job 继续等；**零活动必须持续**（建议 ≥10–15 分钟 CPU/内存均不增长、且无新输出/产物）才按最小范围终止卡住的执行进程，任务记 failed/blocked，报告用户定夺，不自动重派；刚有产出（刚写文件、刚有 CPU/内存增量）时即使当前采样为 0，也先重启等待，不得立即终止。轮询间隔 10–30 秒。
+- 未适配终端：Antigravity CLI（`agy 1.5.17`）、Codex CLI 纯命令行 TUI、KimiCode、WorkBuddy 尚未完成独立端到端适配，仍按各自能力或默认被动；不得把桌面端结果外推。
+- 回退：会话关闭或进程退出后通知丢失（`codex queue` 亦不传 `--resume`），按被动处理、不补造；等待期间不挂 active goal（或按项目要求暂停），避免 goal 自动轮次与通知叠加。
 
 
 ## C2-A1工具实现与重连验收（2026-10-06）

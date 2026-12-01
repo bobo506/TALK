@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """等待 TALK 任务进入终态的程序轮询小工具（不调用模型）。
 
-用途：在支持“后台任务完成通知”的终端（DSH 桌面端、Antigravity 桌面端等）里由后台 job 运行。
+用途：
+- 在原生支持“后台任务完成通知”的终端（DSH 桌面端、Antigravity 桌面应用）里由后台 job 运行；
+- 在 Codex 桌面 App 里配合 ``--notify-codex --detach`` 脱离当前回合，后台轮询到终态/澄清/检查点后通过 ``codex queue --thread <CODEX_THREAD_ID>`` 唤醒原空闲会话（不传 ``--resume``，不复活已关闭会话）。
+
 任务进入终态或需要人工动作时本进程退出并触发终端通知；仅终态可进入取件、核验。
 等待期间不产生任何模型调用。
 
 边界：
 - 只读 ``GET /api/tasks/{id}``，不领取、不完成、不取消、不写任务；
-- 身份来自显式 ``--key-file``、``--member-id``（按 ``TALK_KEYS_DIR`` / ``TALK_HOME/data/keys`` / ``~/.talk/keys`` 安全查找，拒绝符号链接），或环境变量 ``TALK_API_KEY`` / ``TALK_WAIT_KEY_FILE``；Key 不写命令行、不打印、不落日志；
+- 身份来自显式 ``--key-file``、``--member-id``（按 ``TALK_KEYS_DIR`` / ``TALK_HOME/data/keys`` / ``~/.talk/keys`` 安全查找，拒绝符号链接与目录联接），或环境变量 ``TALK_API_KEY`` / ``TALK_WAIT_KEY_FILE``；Key 不写命令行、不打印、不落日志；
 - 默认每 15 秒查一次、单次 job 最长 1 小时；到时退出不是任务失败，而是**检查点**：发起者应核对任务与执行进程的实际活动，有活动则重启 job 继续等，无活动则停止并请示；到点或出错都输出单行可读结果。
 
-退出码：0=任务已进入终态（任务本身成功与否看输出）；1=等待超时；
-2=等待错误（Key/任务不可读等）；3=需要人工动作；64=用法错误。
+退出码：0=任务已进入终态或已成功脱离后台等待（看输出前缀）；1=等待超时；
+2=等待错误（Key/任务/Codex 唤醒配置不可用等）；3=需要人工动作；64=用法错误。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -29,12 +35,16 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_INTERVAL = 15.0
 DEFAULT_TIMEOUT = 3600.0
 DEFAULT_REQUEST_TIMEOUT = 10.0
+DEFAULT_CODEX_NOTIFY_TIMEOUT = 30.0
 MIN_INTERVAL = 5.0
 
 TERMINAL_STATUS = frozenset(("succeeded", "failed", "canceled"))
 TERMINAL_WORKFLOW = frozenset(("submitted", "completed", "failed", "canceled"))
 KEY_ENV_NAMES = ("TALK_API_KEY", "TALK_WAIT_KEY_FILE")
 _MEMBER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$")
+_CODEX_THREAD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CODEX_BIN_NAMES = frozenset(("codex", "codex.exe", "codex.cmd"))
+_CMD_UNSAFE_RE = re.compile(r'[\r\n\t\x00-\x1f\x7f&|<>^%!"`()]')
 
 
 class WaitError(RuntimeError):
@@ -86,8 +96,10 @@ def wait_for_task(
     其它 ``OSError`` 视为瞬时网络错误继续重试直到总时长上限。
     """
 
-    if interval < MIN_INTERVAL:
+    if not math.isfinite(interval) or interval < MIN_INTERVAL:
         raise WaitError(f"轮询间隔不得小于 {int(MIN_INTERVAL)} 秒", code="invalid_interval")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise WaitError("timeout 必须是有限正数", code="invalid_timeout")
     started = clock()
     last: dict | None = None
     while True:
@@ -288,8 +300,11 @@ def resolve_key(
     env = os.environ if environ is None else environ
     if key_file is not None and member_id is not None:
         raise WaitError("--key-file 与 --member-id 不能同时指定", code="invalid_key_args")
-    if key_file:
-        path = Path(key_file).expanduser()
+    if key_file is not None:
+        cleaned_key_file = str(key_file).strip()
+        if not cleaned_key_file:
+            raise WaitError("密钥文件路径不能为空", code="key_missing")
+        path = Path(cleaned_key_file).expanduser()
         key = _read_key_text(path, missing_msg=f"密钥文件不可读：{path}")
         source = f"密钥文件 {path}"
     elif member_id is not None:
@@ -315,6 +330,178 @@ def resolve_key(
     return key, source
 
 
+def resolve_codex_thread(
+    notify_codex: bool,
+    notify_codex_thread: str | None,
+    environ: dict | None = None,
+) -> str | None:
+    """解析 Codex 唤醒目标线程 ID；仅在显式启用 Codex 唤醒时校验并返回。"""
+
+    if not notify_codex and notify_codex_thread is None:
+        return None
+    env = os.environ if environ is None else environ
+    raw = notify_codex_thread if notify_codex_thread is not None else (env.get("CODEX_THREAD_ID") or "")
+    cleaned = str(raw).strip()
+    if not cleaned:
+        raise WaitError(
+            "未检测到 CODEX_THREAD_ID：请在 Codex 会话内运行或显式传 --notify-codex-thread，否则按被动模式处理",
+            code="codex_thread_missing",
+        )
+    if not _CODEX_THREAD_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise WaitError(
+            "无效 Codex 线程 ID（仅允许 ASCII 字母/数字及 ._-，且不得以连字符开头或含路径段）",
+            code="invalid_codex_thread",
+        )
+    return cleaned
+
+
+def resolve_codex_bin(codex_bin: str | None, environ: dict | None = None) -> str:
+    """解析受信任的 codex 可执行文件路径：--codex-bin > CODEX_APP_RUNTIME_CLI_PATH > PATH。"""
+
+    env = os.environ if environ is None else environ
+    if codex_bin is not None:
+        raw = codex_bin
+    else:
+        raw = (env.get("CODEX_APP_RUNTIME_CLI_PATH") or "").strip()
+        if not raw:
+            env_path = next((str(v).strip() for k, v in env.items() if k.upper() == "PATH" and str(v).strip()), "")
+            raw = (shutil.which("codex", path=env_path) or "") if env_path else ""
+    cleaned = str(raw).strip()
+    if not cleaned:
+        raise WaitError(
+            "未找到 codex 可执行文件（已检查 --codex-bin / CODEX_APP_RUNTIME_CLI_PATH / PATH）",
+            code="codex_bin_missing",
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise WaitError("无效 codex 可执行文件路径", code="codex_bin_unsafe")
+    path = Path(cleaned).expanduser()
+    if not path.is_absolute():
+        raise WaitError("codex 可执行文件必须是绝对路径", code="codex_bin_unsafe")
+    if path.name.lower() not in _CODEX_BIN_NAMES:
+        raise WaitError("仅允许执行名为 codex / codex.exe / codex.cmd 的官方入口", code="codex_bin_unsafe")
+    if _is_reparse_link(path):
+        raise WaitError("拒绝通过符号链接或目录联接执行 codex", code="codex_bin_unsafe")
+    if not path.is_file():
+        raise WaitError(f"codex 可执行文件不存在：{path.name}", code="codex_bin_missing")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise WaitError(f"无法解析 codex 可执行文件路径（{exc.strerror or exc}）", code="codex_bin_missing") from None
+    if resolved.name.lower() not in _CODEX_BIN_NAMES:
+        raise WaitError("codex 解析目标名称不在白名单内", code="codex_bin_unsafe")
+    return str(resolved)
+
+
+def format_codex_wakeup_message(event: str, task_id: int, summary_line: str) -> str:
+    """构造单行脱敏 Codex 唤醒消息（不含密钥，并剔除 Windows .cmd 元字符）。"""
+
+    clean_line = _CMD_UNSAFE_RE.sub(" ", summary_line).strip()
+    clean_line = re.sub(r"\s+", " ", clean_line)
+    hints = {
+        "done": "请读取交付摘要、核验并收取结果",
+        "attention": "请读取任务与 Hall 问题；能答复时提交澄清答复并重启等待，否则请示用户",
+        "timeout": "检查点到期不是任务失败；请核对任务状态与执行进程实际活动，有活动则重启等待",
+        "error": "等待出错，请手动检查任务状态",
+    }
+    hint = hints.get(event, "请检查任务状态")
+    text = f"[TALK 主动等待通知] {clean_line}（{hint}）"
+    return text[:420]
+
+
+def notify_codex_queue(
+    codex_bin: str,
+    thread_id: str,
+    message: str,
+    *,
+    timeout: float = DEFAULT_CODEX_NOTIFY_TIMEOUT,
+) -> tuple[bool, str]:
+    """向仍在运行的 Codex 会话投递单条唤醒消息（绝不传 --resume，不复活已关闭会话）。"""
+
+    argv = [codex_bin, "queue", "--thread", thread_id, "--message", message]
+    kwargs: dict = {
+        "shell": False,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired:
+        return False, "codex_queue_timeout"
+    except OSError as exc:
+        return False, f"codex_queue_os_error:{type(exc).__name__}"
+    if completed.returncode != 0:
+        return False, f"codex_queue_exit_{completed.returncode}"
+    return True, ""
+
+
+def _build_detached_argv(
+    args: argparse.Namespace,
+    *,
+    base_url: str,
+    codex_thread: str | None,
+    codex_bin: str | None,
+) -> list[str]:
+    argv = [
+        sys.executable,
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "scripts.talk_wait_task",
+        "--task-id",
+        str(int(args.task_id)),
+        "--base-url",
+        base_url,
+        "--interval",
+        str(args.interval),
+        "--timeout",
+        str(args.timeout),
+        "--request-timeout",
+        str(args.request_timeout),
+    ]
+    if args.key_file and str(args.key_file).strip():
+        argv.extend(["--key-file", str(Path(str(args.key_file).strip()).expanduser().resolve())])
+    elif args.member_id is not None:
+        argv.extend(["--member-id", _validate_member_id(args.member_id)])
+    if codex_thread is not None:
+        argv.extend(["--notify-codex-thread", codex_thread])
+    if codex_bin is not None:
+        argv.extend(["--codex-bin", codex_bin])
+    return argv
+
+
+def spawn_detached_waiter(argv: list[str], *, cwd: Path | None = None) -> int:
+    """脱离当前回合启动后台轮询进程（Windows 支持 breakaway 回退，绝不弹出黑窗）。"""
+
+    workdir = str(cwd or Path(__file__).resolve().parents[1])
+    base_kwargs: dict = {
+        "cwd": workdir,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+        try:
+            proc = subprocess.Popen(argv, creationflags=flags | breakaway, **base_kwargs)
+        except PermissionError:
+            proc = subprocess.Popen(argv, creationflags=flags, **base_kwargs)
+    else:
+        proc = subprocess.Popen(argv, start_new_session=True, **base_kwargs)
+    return int(proc.pid)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="等待 TALK 任务进入终态（程序轮询，不调用模型）",
@@ -328,6 +515,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     parser.add_argument("--request-timeout", type=float, default=DEFAULT_REQUEST_TIMEOUT)
+    parser.add_argument("--notify-codex", action="store_true", help="等待结束时通过 codex queue 唤醒当前 Codex 会话")
+    parser.add_argument("--notify-codex-thread", default=None, help="显式指定 codex queue 目标会话 UUID/名称（默认读 CODEX_THREAD_ID）")
+    parser.add_argument("--codex-bin", default=None, help="显式指定 codex 可执行文件路径（默认读 CODEX_APP_RUNTIME_CLI_PATH 或 PATH）")
+    parser.add_argument("--detach", action="store_true", help="预检通过后脱离当前回合在后台轮询并立即返回（需配合 --notify-codex）")
     parser.add_argument("--json", action="store_true", help="输出单行 JSON")
     return parser
 
@@ -343,14 +534,134 @@ def _summary(task: dict, elapsed: float) -> dict:
     }
 
 
+def _format_outcome_line(payload: dict) -> str:
+    if payload["reason"]:
+        return (
+            f"TALK_TASK_ATTENTION task={payload['task_id']} status={payload['status']} "
+            f"workflow={payload['workflow_status']} reason={payload['reason']} "
+            f"elapsed={payload['elapsed_seconds']}s"
+        )
+    return (
+        "TALK_TASK_DONE task={0} status={1} workflow={2} result={3} elapsed={4}s".format(
+            payload["task_id"],
+            payload["status"],
+            payload["workflow_status"],
+            payload["result_message_id"],
+            payload["elapsed_seconds"],
+        )
+    )
+
+
+def _emit_task_outcome(
+    task: dict,
+    elapsed: float,
+    *,
+    as_json: bool,
+    codex_target: tuple[str, str] | None = None,
+) -> int:
+    payload = _summary(task, elapsed)
+    reason = None if is_terminal(task) else attention_reason(task)
+    payload["event"] = "attention" if reason else "done"
+    payload["outcome"] = payload["event"]
+    payload["reason"] = reason
+    line = _format_outcome_line(payload)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(line)
+    if codex_target is not None:
+        codex_bin, thread_id = codex_target
+        ok, err = notify_codex_queue(
+            codex_bin,
+            thread_id,
+            format_codex_wakeup_message(payload["event"], int(payload["task_id"] or 0), line),
+        )
+        if not ok:
+            print(f"TALK_CODEX_NOTIFY_FAILED reason={err}", file=sys.stderr)
+    return 3 if reason else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:  # argparse 用法错误
         return 0 if exc.code == 0 else 64
+
+    codex_target: tuple[str, str] | None = None
     try:
+        if args.task_id <= 0:
+            raise WaitError("task_id 必须是正整数", code="invalid_task_id")
+        if not math.isfinite(args.interval) or args.interval < MIN_INTERVAL:
+            raise WaitError(f"轮询间隔不得小于 {int(MIN_INTERVAL)} 秒", code="invalid_interval")
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise WaitError("timeout 必须是有限正数", code="invalid_timeout")
+        if not math.isfinite(args.request_timeout) or args.request_timeout <= 0:
+            raise WaitError("request_timeout 必须是有限正数", code="invalid_request_timeout")
         base_url = resolve_base_url(args.base_url)
         key, _source = resolve_key(args.key_file, member_id=args.member_id)
+        codex_thread = resolve_codex_thread(args.notify_codex, args.notify_codex_thread)
+        codex_bin = resolve_codex_bin(args.codex_bin) if codex_thread is not None else None
+        if codex_thread is not None and codex_bin is not None:
+            codex_target = (codex_bin, codex_thread)
+        if args.detach:
+            if codex_target is None:
+                raise WaitError(
+                    "使用 --detach 时必须指定唤醒通道（如 --notify-codex 或 --notify-codex-thread）",
+                    code="detach_requires_notify",
+                )
+            try:
+                preflight = fetch_task(base_url, key, args.task_id, request_timeout=args.request_timeout)
+            except OSError as exc:
+                if (os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED") or "").strip() == "1":
+                    raise WaitError(
+                        "当前处于禁用网络的沙箱（CODEX_SANDBOX_NETWORK_DISABLED=1），无法访问本地 TALK API；请在放行网络/非沙箱模式下启动等待",
+                        code="sandbox_network_disabled",
+                    ) from None
+                raise WaitError(f"预检访问 TALK API 失败：{exc}", code="api_unreachable") from None
+            if is_terminal(preflight) or attention_reason(preflight):
+                # 预检瞬间已就绪：当前回合直接拿结果，无需派生后台进程或重复投递队列。
+                return _emit_task_outcome(preflight, 0.0, as_json=args.json, codex_target=None)
+            child_argv = _build_detached_argv(
+                args,
+                base_url=base_url,
+                codex_thread=codex_thread,
+                codex_bin=codex_bin,
+            )
+            try:
+                pid = spawn_detached_waiter(child_argv)
+            except OSError as exc:
+                raise WaitError(f"无法启动后台等待进程：{exc.strerror or exc}", code="detach_failed") from None
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "event": "detached",
+                            "outcome": "detached",
+                            "task_id": args.task_id,
+                            "pid": pid,
+                            "notify": "codex",
+                            "thread": codex_thread,
+                            "reason": None,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"TALK_WAIT_DETACHED task={args.task_id} pid={pid} notify=codex thread={codex_thread}")
+            return 0
+    except WaitError as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {"event": "error", "code": exc.code, "message": str(exc), "outcome": "error", "reason": None},
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"TALK_TASK_ERROR code={exc.code} message={exc}")
+        return 2
+
+    try:
         task, elapsed = wait_for_task(
             args.task_id,
             lambda task_id: fetch_task(
@@ -360,48 +671,43 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
         )
     except WaitTimeout as exc:
+        line = f"TALK_TASK_TIMEOUT task={exc.task_id} elapsed={int(exc.elapsed)}s"
         if args.json:
             print(json.dumps({"event": "timeout", "task_id": exc.task_id,
                               "elapsed_seconds": int(exc.elapsed), "outcome": "timeout", "reason": None}, ensure_ascii=False))
         else:
-            print(f"TALK_TASK_TIMEOUT task={exc.task_id} elapsed={int(exc.elapsed)}s")
+            print(line)
+        if codex_target is not None:
+            ok, err = notify_codex_queue(
+                codex_target[0],
+                codex_target[1],
+                format_codex_wakeup_message("timeout", exc.task_id, line),
+            )
+            if not ok:
+                print(f"TALK_CODEX_NOTIFY_FAILED reason={err}", file=sys.stderr)
         return 1
     except WaitError as exc:
+        line = f"TALK_TASK_ERROR code={exc.code} message={exc}"
         if args.json:
             print(json.dumps({"event": "error", "code": exc.code, "message": str(exc),
                               "outcome": "error", "reason": None},
                              ensure_ascii=False))
         else:
-            print(f"TALK_TASK_ERROR code={exc.code} message={exc}")
+            print(line)
+        if codex_target is not None:
+            ok, err = notify_codex_queue(
+                codex_target[0],
+                codex_target[1],
+                format_codex_wakeup_message("error", args.task_id, line),
+            )
+            if not ok:
+                print(f"TALK_CODEX_NOTIFY_FAILED reason={err}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("TALK_TASK_CANCELED", file=sys.stderr)
         return 130
 
-    payload = _summary(task, elapsed)
-    reason = None if is_terminal(task) else attention_reason(task)
-    payload["event"] = "attention" if reason else "done"
-    payload["outcome"] = payload["event"]
-    payload["reason"] = reason
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False))
-    elif reason:
-        print(
-            f"TALK_TASK_ATTENTION task={payload['task_id']} status={payload['status']} "
-            f"workflow={payload['workflow_status']} reason={reason} "
-            f"elapsed={payload['elapsed_seconds']}s"
-        )
-    else:
-        print(
-            "TALK_TASK_DONE task={0} status={1} workflow={2} result={3} elapsed={4}s".format(
-                payload["task_id"],
-                payload["status"],
-                payload["workflow_status"],
-                payload["result_message_id"],
-                payload["elapsed_seconds"],
-            )
-        )
-    return 3 if reason else 0
+    return _emit_task_outcome(task, elapsed, as_json=args.json, codex_target=codex_target)
 
 
 if __name__ == "__main__":

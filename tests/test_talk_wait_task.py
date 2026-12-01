@@ -469,5 +469,238 @@ class MemberKeyAndBaseUrlTests(unittest.TestCase):
         self.assertIn("invalid_base_url", out.getvalue())
 
 
+class CodexWakeupAndDetachTests(unittest.TestCase):
+    def test_resolve_codex_thread_validation_and_precedence(self) -> None:
+        self.assertIsNone(waiter.resolve_codex_thread(False, None, environ={"CODEX_THREAD_ID": "abc"}))
+        self.assertEqual(
+            waiter.resolve_codex_thread(True, None, environ={"CODEX_THREAD_ID": "00000000-0000-7000-8000-000000000001"}),
+            "00000000-0000-7000-8000-000000000001",
+        )
+        self.assertEqual(
+            waiter.resolve_codex_thread(True, "explicit-thread", environ={"CODEX_THREAD_ID": "env-thread"}),
+            "explicit-thread",
+        )
+        with self.assertRaises(waiter.WaitError) as ctx:
+            waiter.resolve_codex_thread(True, None, environ={})
+        self.assertEqual(ctx.exception.code, "codex_thread_missing")
+        for bad in ("--remote=evil", "-x", "a b", "a..b", "a/b", "a\nb", "中文"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(waiter.WaitError) as ctx:
+                    waiter.resolve_codex_thread(True, bad, environ={})
+                self.assertEqual(ctx.exception.code, "invalid_codex_thread")
+
+    def test_resolve_codex_bin_precedence_and_safety(self) -> None:
+        with self.assertRaises(waiter.WaitError) as ctx:
+            waiter.resolve_codex_bin(None, environ={})
+        self.assertEqual(ctx.exception.code, "codex_bin_missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            desk = Path(tmp) / "codex.exe"
+            desk.write_bytes(b"stub")
+            bad_name = Path(tmp) / "cmd.exe"
+            bad_name.write_bytes(b"stub")
+            self.assertEqual(
+                waiter.resolve_codex_bin(None, environ={"CODEX_APP_RUNTIME_CLI_PATH": str(desk)}),
+                str(desk.resolve()),
+            )
+            self.assertEqual(
+                waiter.resolve_codex_bin(None, environ={"PATH": tmp}),
+                str(desk.resolve()),
+            )
+            self.assertEqual(
+                waiter.resolve_codex_bin(str(desk), environ={"CODEX_APP_RUNTIME_CLI_PATH": str(bad_name)}),
+                str(desk.resolve()),
+            )
+            with self.assertRaises(waiter.WaitError) as ctx:
+                waiter.resolve_codex_bin("codex.exe", environ={})
+            self.assertEqual(ctx.exception.code, "codex_bin_unsafe")
+            with self.assertRaises(waiter.WaitError) as ctx:
+                waiter.resolve_codex_bin(str(bad_name), environ={})
+            self.assertEqual(ctx.exception.code, "codex_bin_unsafe")
+            # Non-existent disallowed basename must reject as unsafe before touching filesystem
+            with self.assertRaises(waiter.WaitError) as ctx:
+                waiter.resolve_codex_bin(str(Path(tmp) / "missing" / "evil.exe"), environ={})
+            self.assertEqual(ctx.exception.code, "codex_bin_unsafe")
+            with self.assertRaises(waiter.WaitError) as ctx:
+                waiter.resolve_codex_bin(str(Path(tmp) / "missing" / "codex.exe"), environ={})
+            self.assertEqual(ctx.exception.code, "codex_bin_missing")
+            link = Path(tmp) / "symlink-dir"
+            link.mkdir()
+            sym = link / "codex.exe"
+            try:
+                sym.symlink_to(desk)
+            except OSError:
+                sym = None
+            if sym is not None:
+                with self.assertRaises(waiter.WaitError) as ctx:
+                    waiter.resolve_codex_bin(str(sym), environ={})
+                self.assertEqual(ctx.exception.code, "codex_bin_unsafe")
+
+    def test_format_codex_wakeup_message_sanitizes_cmd_metachars(self) -> None:
+        msg = waiter.format_codex_wakeup_message(
+            "done",
+            417,
+            'TALK_TASK_DONE task=417 status=succeeded &|<>^%!"()\r\nnext',
+        )
+        for forbidden in ("&", "|", "<", ">", "^", "%", "!", '"', "(", ")", "\r", "\n"):
+            self.assertNotIn(forbidden, msg)
+        self.assertIn("TALK_TASK_DONE task=417", msg)
+        self.assertLessEqual(len(msg), 420)
+
+    def test_notify_codex_queue_never_passes_resume_and_handles_failures(self) -> None:
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            captured["kwargs"] = kwargs
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(waiter.subprocess, "run", side_effect=fake_run):
+            ok, err = waiter.notify_codex_queue("C:/codex.exe", "thr-1", "hello")
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        self.assertEqual(captured["argv"], ["C:/codex.exe", "queue", "--thread", "thr-1", "--message", "hello"])
+        self.assertNotIn("--resume", captured["argv"])
+        self.assertFalse(captured["kwargs"]["shell"])
+
+        with mock.patch.object(waiter.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            ok, err = waiter.notify_codex_queue("C:/codex.exe", "thr-1", "hello")
+        self.assertEqual((ok, err), (False, "codex_queue_exit_1"))
+
+        with mock.patch.object(waiter.subprocess, "run", side_effect=waiter.subprocess.TimeoutExpired(["codex"], 5)):
+            ok, err = waiter.notify_codex_queue("C:/codex.exe", "thr-1", "hello")
+        self.assertEqual((ok, err), (False, "codex_queue_timeout"))
+
+    def test_main_notifies_codex_on_done_attention_timeout_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_bin = Path(tmp) / "codex.exe"
+            codex_bin.write_bytes(b"stub")
+            cases = [
+                ("done", lambda *a, **k: (task(status="succeeded", workflow="submitted"), 5.0), 0),
+                ("attention", lambda *a, **k: (task(workflow="clarification_requested"), 5.0), 3),
+                ("timeout", mock.Mock(side_effect=waiter.WaitTimeout(task_id=417, elapsed=60, last=None)), 1),
+                ("error", mock.Mock(side_effect=waiter.WaitError("gone", code="task_unavailable")), 2),
+            ]
+            for label, wait_effect, expected_code in cases:
+                with self.subTest(label=label):
+                    out = io.StringIO()
+                    with mock.patch.object(waiter, "resolve_key", return_value=("SECRET_KEY", "test")), \
+                         mock.patch.object(waiter, "wait_for_task", side_effect=wait_effect), \
+                         mock.patch.object(waiter, "notify_codex_queue", return_value=(True, "")) as notify, \
+                         redirect_stdout(out):
+                        code = waiter.main([
+                            "--task-id", "417",
+                            "--notify-codex-thread", "thr-123",
+                            "--codex-bin", str(codex_bin),
+                        ])
+                    self.assertEqual(code, expected_code)
+                    notify.assert_called_once()
+                    called_bin, called_thread, called_msg = notify.call_args.args
+                    self.assertEqual(called_bin, str(codex_bin.resolve()))
+                    self.assertEqual(called_thread, "thr-123")
+                    self.assertNotIn("SECRET_KEY", called_msg)
+
+    def test_detach_requires_notify_and_checks_sandbox_and_preflight(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(waiter, "resolve_key", return_value=("SECRET_KEY", "test")), redirect_stdout(out):
+            code = waiter.main(["--task-id", "417", "--detach"])
+        self.assertEqual(code, 2)
+        self.assertIn("detach_requires_notify", out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_bin = Path(tmp) / "codex.exe"
+            codex_bin.write_bytes(b"stub")
+
+            # 1) Sandbox network disabled detected before spawning detached child
+            out = io.StringIO()
+            with mock.patch.dict("os.environ", {"CODEX_SANDBOX_NETWORK_DISABLED": "1"}, clear=False), \
+                 mock.patch.object(waiter, "resolve_key", return_value=("SECRET_KEY", "test")), \
+                 mock.patch.object(waiter, "fetch_task", side_effect=OSError("WinError 10013")), \
+                 mock.patch.object(waiter, "spawn_detached_waiter") as spawn, \
+                 redirect_stdout(out):
+                code = waiter.main([
+                    "--task-id", "417", "--detach",
+                    "--notify-codex-thread", "thr-123", "--codex-bin", str(codex_bin),
+                ])
+            self.assertEqual(code, 2)
+            self.assertIn("sandbox_network_disabled", out.getvalue())
+            spawn.assert_not_called()
+
+            # 2) Already terminal during preflight: returns immediately without spawning or duplicate queue push
+            out = io.StringIO()
+            with mock.patch.object(waiter, "resolve_key", return_value=("SECRET_KEY", "test")), \
+                 mock.patch.object(waiter, "fetch_task", return_value=task(status="succeeded", workflow="submitted")), \
+                 mock.patch.object(waiter, "spawn_detached_waiter") as spawn, \
+                 mock.patch.object(waiter, "notify_codex_queue") as notify, \
+                 redirect_stdout(out):
+                code = waiter.main([
+                    "--task-id", "417", "--detach",
+                    "--notify-codex-thread", "thr-123", "--codex-bin", str(codex_bin),
+                ])
+            self.assertEqual(code, 0)
+            self.assertIn("TALK_TASK_DONE task=417", out.getvalue())
+            spawn.assert_not_called()
+            notify.assert_not_called()
+
+            # 3) Running task spawns detached watcher without --detach and without leaking key in argv
+            out = io.StringIO()
+            with mock.patch.object(waiter, "resolve_key", return_value=("SECRET_KEY", "test")), \
+                 mock.patch.object(waiter, "fetch_task", return_value=task(status="running", workflow="in_progress")), \
+                 mock.patch.object(waiter, "spawn_detached_waiter", return_value=54321) as spawn, \
+                 redirect_stdout(out):
+                code = waiter.main([
+                    "--task-id", "417", "--detach", "--json",
+                    "--member-id", "agent:codex-t",
+                    "--notify-codex-thread", "thr-123", "--codex-bin", str(codex_bin),
+                ])
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual((payload["outcome"], payload["pid"], payload["thread"]), ("detached", 54321, "thr-123"))
+            child_argv = spawn.call_args.args[0]
+            self.assertNotIn("--detach", child_argv)
+            self.assertIn("--notify-codex-thread", child_argv)
+            self.assertIn("--member-id", child_argv)
+            self.assertNotIn("SECRET_KEY", " ".join(child_argv))
+
+    def test_empty_key_file_does_not_fallback_or_detach_with_cwd(self) -> None:
+        with self.assertRaises(waiter.WaitError) as ctx:
+            waiter.resolve_key("", environ={"TALK_API_KEY": "env-key"})
+        self.assertEqual(ctx.exception.code, "key_missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_bin = Path(tmp) / "codex.exe"
+            codex_bin.write_bytes(b"stub")
+            out = io.StringIO()
+            with mock.patch.dict("os.environ", {"TALK_API_KEY": "env-key"}, clear=False), \
+                 mock.patch.object(waiter, "spawn_detached_waiter") as spawn, \
+                 redirect_stdout(out):
+                rc = waiter.main([
+                    "--task-id", "417", "--key-file", "", "--detach",
+                    "--notify-codex-thread", "thr-123", "--codex-bin", str(codex_bin),
+                ])
+        self.assertEqual(rc, 2)
+        self.assertIn("key_missing", out.getvalue())
+        spawn.assert_not_called()
+
+    def test_numeric_argument_validation(self) -> None:
+        for bad_args, code_name in (
+            (["--task-id", "0"], "invalid_task_id"),
+            (["--task-id", "1", "--interval", "1"], "invalid_interval"),
+            (["--task-id", "1", "--timeout", "0"], "invalid_timeout"),
+            (["--task-id", "1", "--timeout", "nan"], "invalid_timeout"),
+            (["--task-id", "1", "--request-timeout", "-1"], "invalid_request_timeout"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = waiter.main(bad_args)
+                self.assertEqual(rc, 2)
+                self.assertIn(code_name, out.getvalue())
+        with self.assertRaises(waiter.WaitError) as ctx:
+            waiter.wait_for_task(1, lambda _t: task(), interval=float("nan"))
+        self.assertEqual(ctx.exception.code, "invalid_interval")
+        with self.assertRaises(waiter.WaitError) as ctx:
+            waiter.wait_for_task(1, lambda _t: task(), timeout=float("nan"))
+        self.assertEqual(ctx.exception.code, "invalid_timeout")
+
+
 if __name__ == "__main__":
     unittest.main()
