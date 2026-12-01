@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from bridges import talk_call_context
@@ -541,7 +542,48 @@ def controller_mode_summary(project: JsonDict) -> JsonDict:
     }
 
 
-def initiator_wait_plan(controller: JsonDict, task_id: Any) -> JsonDict:
+_SAFE_WAIT_AGENT_RE = re.compile(r"^agent:[A-Za-z0-9][A-Za-z0-9._-]{0,121}$")
+_SAFE_WAIT_URL_RE = re.compile(
+    r"^https?://[A-Za-z0-9._:\[\]-]+(?:/[A-Za-z0-9._~/-]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _safe_wait_base_url(base_url: Any) -> str | None:
+    if not isinstance(base_url, str):
+        return None
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned or not _SAFE_WAIT_URL_RE.fullmatch(cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.netloc.endswith(":")
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and not (1 <= port <= 65535))
+    ):
+        return None
+    normalized = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+    if normalized == "http://127.0.0.1:8000":
+        return None
+    return normalized
+
+
+def initiator_wait_plan(
+    controller: JsonDict,
+    task_id: Any,
+    *,
+    member_id: Any = None,
+    base_url: Any = None,
+) -> JsonDict:
     """派发成功后按项目保存模式给出发起者的等待指示（纯函数，不启动任何进程）。
 
     - ``active``：给出后台轮询命令模板，并如实标注需要“后台完成通知”能力；
@@ -554,10 +596,23 @@ def initiator_wait_plan(controller: JsonDict, task_id: Any) -> JsonDict:
     if mode == "active":
         command = None
         if isinstance(task_id, int) and not isinstance(task_id, bool) and task_id > 0:
-            command = (
-                f"python -B -X utf8 -m scripts.talk_wait_task --task-id {task_id} "
-                "--key-file <调用者自己的 Key 文件>"
+            parts = [f"python -B -X utf8 -m scripts.talk_wait_task --task-id {task_id}"]
+            safe_url = _safe_wait_base_url(base_url)
+            if safe_url:
+                parts.append(f"--base-url {safe_url}")
+            safe_agent = (
+                member_id.strip()
+                if isinstance(member_id, str)
+                and _SAFE_WAIT_AGENT_RE.fullmatch(member_id.strip())
+                and ".." not in member_id
+                and not member_id.strip().endswith(".")
+                else None
             )
+            if safe_agent:
+                parts.append(f"--member-id {safe_agent}")
+            else:
+                parts.append("--key-file <调用者自己的 Key 文件>")
+            command = " ".join(parts)
         return {
             "saved_mode": "active",
             "saved_version": version,
@@ -852,7 +907,10 @@ def delegate_task(
         # 开关只在派发瞬间求值一次：响应回显当前保存模式对应的等待动作，
         # 不启动进程、不改变任务、不授予任何权限。
         result["initiator_wait"] = initiator_wait_plan(
-            controller_mode_summary(project), result.get("id")
+            controller_mode_summary(project),
+            result.get("id"),
+            member_id=result.get("created_by"),
+            base_url=talk_call_context.env("TALK_BASE_URL"),
         )
     return result
 

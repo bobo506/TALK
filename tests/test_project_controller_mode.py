@@ -771,6 +771,55 @@ class ControllerModeToolTests(RouteTestCase):
         self.assertFalse(end["requires_completion_notification"])
         self.assertIn("结束本轮", end["note"])
 
+    def test_agent_delegate_initiator_wait_command_runs_wait_script(self):
+        """agent:* 发起者收到的 initiator_wait.command 带 --member-id 且可直接运行。"""
+        import io
+        import shlex
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from scripts import talk_wait_task as waiter
+
+        self.add_member("agent:antigravity-t", api_key="agy-t-key", display_name="Antigravity 终端")
+        self.set_mode("prj_tools", "active", 0)
+        with LiveTalkServer(main.app) as base_url:
+            env = self._environment(base_url, "agy-t-key", "agent:antigravity-t")
+            with patch.dict(os.environ, env, clear=False):
+                delegated = dispatch_tool(
+                    "talk_delegate_task",
+                    {
+                        "project_id": "prj_tools",
+                        "target_member_id": "agent:worker",
+                        "content": "Antigravity 主动模式自检",
+                    },
+                )
+            wait = delegated["initiator_wait"]
+            self.assertEqual(wait["action"], "start_background_wait")
+            self.assertIn(f"--task-id {delegated['id']}", wait["command"])
+            self.assertIn("--member-id agent:antigravity-t", wait["command"])
+            self.assertIn(f"--base-url {base_url}", wait["command"])
+
+            # 将任务置为已取消终态，直接按返回命令参数执行 scripts.talk_wait_task。
+            with self.make_client() as client:
+                cancel_resp = client.post(
+                    f"/api/tasks/{delegated['id']}/cancel",
+                    headers={"X-API-Key": "agy-t-key"},
+                )
+                self.assertEqual(cancel_resp.status_code, 200, cancel_resp.text)
+
+            tokens = shlex.split(wait["command"])
+            self.assertEqual(tokens[:6], ["python", "-B", "-X", "utf8", "-m", "scripts.talk_wait_task"])
+            argv = tokens[6:]
+            with tempfile.TemporaryDirectory() as tmp:
+                keys_dir = Path(tmp) / "keys"
+                keys_dir.mkdir()
+                (keys_dir / "agent_antigravity-t.key").write_text("agy-t-key", encoding="utf-8")
+                out = io.StringIO()
+                with patch.dict(os.environ, {"TALK_KEYS_DIR": str(keys_dir)}, clear=False), redirect_stdout(out):
+                    code = waiter.main(argv)
+            self.assertEqual(code, 0)
+            self.assertIn(f"TALK_TASK_DONE task={delegated['id']}", out.getvalue())
+
     def test_mode_matches_the_project_get_and_reuses_one_request(self):
         self.set_mode("prj_tools", "active", 0)
         requests: list[tuple[str, str]] = []
@@ -915,6 +964,72 @@ class ControllerModeToolTests(RouteTestCase):
         )
         self.assertEqual(no_id["action"], "start_background_wait")
         self.assertIsNone(no_id["command"])
+
+        # agent 发起者给出可直接执行的 --member-id；非默认服务地址附 --base-url；
+        # 恶意/含空白/含凭据的参数不拼入命令。
+        agy = initiator_wait_plan(
+            controller_mode_summary(
+                {"project_id": "p", "controller_mode": "active", "controller_mode_version": 2}
+            ),
+            88,
+            member_id="agent:antigravity-t",
+            base_url="http://127.0.0.1:8000",
+        )
+        self.assertEqual(
+            agy["command"],
+            "python -B -X utf8 -m scripts.talk_wait_task --task-id 88 --member-id agent:antigravity-t",
+        )
+        custom_port = initiator_wait_plan(
+            controller_mode_summary(
+                {"project_id": "p", "controller_mode": "active", "controller_mode_version": 2}
+            ),
+            89,
+            member_id="agent:antigravity-t",
+            base_url="http://127.0.0.1:18080/",
+        )
+        self.assertEqual(
+            custom_port["command"],
+            "python -B -X utf8 -m scripts.talk_wait_task --task-id 89 --base-url http://127.0.0.1:18080 --member-id agent:antigravity-t",
+        )
+        unsafe = initiator_wait_plan(
+            controller_mode_summary(
+                {"project_id": "p", "controller_mode": "active", "controller_mode_version": 2}
+            ),
+            90,
+            member_id="agent:bad;rm -rf /",
+            base_url="http://user:secret@127.0.0.1:9000/?a=1",
+        )
+        self.assertEqual(
+            unsafe["command"],
+            "python -B -X utf8 -m scripts.talk_wait_task --task-id 90 --key-file <调用者自己的 Key 文件>",
+        )
+        # 畸形 IPv6 / 非法端口不崩溃且省略 --base-url；大写 scheme 规范化后正确保留或省略默认地址。
+        for bad_url in ("http://[::1", "http://a]b:8000", "http://127.0.0.1:abc", "http://127.0.0.1:99999", "http://127.0.0.1:", "HTTP://127.0.0.1:8000/"):
+            with self.subTest(bad_url=bad_url):
+                res = initiator_wait_plan(
+                    controller_mode_summary(
+                        {"project_id": "p", "controller_mode": "active", "controller_mode_version": 2}
+                    ),
+                    91,
+                    member_id="agent:antigravity-t",
+                    base_url=bad_url,
+                )
+                self.assertEqual(
+                    res["command"],
+                    "python -B -X utf8 -m scripts.talk_wait_task --task-id 91 --member-id agent:antigravity-t",
+                )
+        upper_custom = initiator_wait_plan(
+            controller_mode_summary(
+                {"project_id": "p", "controller_mode": "active", "controller_mode_version": 2}
+            ),
+            92,
+            member_id="agent:antigravity-t",
+            base_url="HTTP://127.0.0.1:18080/",
+        )
+        self.assertEqual(
+            upper_custom["command"],
+            "python -B -X utf8 -m scripts.talk_wait_task --task-id 92 --base-url http://127.0.0.1:18080 --member-id agent:antigravity-t",
+        )
 
     def test_tool_surface_unchanged_and_description_documents_wait_semantics(self):
         self.assertEqual(len(TOOL_SCHEMAS), 10)

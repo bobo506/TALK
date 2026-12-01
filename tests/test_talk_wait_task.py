@@ -290,9 +290,183 @@ class AttentionTests(unittest.TestCase):
     def test_usage_and_key_errors(self):
         with mock.patch("sys.stderr", new_callable=io.StringIO):
             self.assertEqual(waiter.main([]), 64)
+            self.assertEqual(
+                waiter.main(["--task-id", "417", "--key-file", "a.key", "--member-id", "agent:antigravity-t"]),
+                64,
+            )
         with mock.patch.object(waiter, "resolve_key", side_effect=waiter.WaitError("missing", code="key_missing")), \
              redirect_stdout(io.StringIO()):
             self.assertEqual(waiter.main(["--task-id", "417"]), 2)
+
+
+class MemberKeyAndBaseUrlTests(unittest.TestCase):
+    def test_member_id_resolves_from_user_home_keys_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            keys_dir = Path(tmp) / ".talk" / "keys"
+            keys_dir.mkdir(parents=True)
+            (keys_dir / "agent_antigravity-t.key").write_text("agy-secret-key\n", encoding="utf-8")
+            key, source = waiter.resolve_key(
+                None,
+                environ={"USERPROFILE": tmp},
+                member_id="agent:antigravity-t",
+            )
+        self.assertEqual(key, "agy-secret-key")
+        self.assertIn("agent:antigravity-t", source)
+        self.assertNotIn("agy-secret-key", source)
+
+    def test_member_id_falls_back_to_underscored_filename_and_talk_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            portable_home = Path(tmp) / "portable"
+            portable_keys = portable_home / "data" / "keys"
+            portable_keys.mkdir(parents=True)
+            (portable_keys / "agent_codex_t.key").write_text("codex-portable-key", encoding="utf-8")
+            user_home = Path(tmp) / "user"
+            user_keys = user_home / ".talk" / "keys"
+            user_keys.mkdir(parents=True)
+            (user_keys / "agent_codex-t.key").write_text("codex-home-key", encoding="utf-8")
+            key, _source = waiter.resolve_key(
+                None,
+                environ={"TALK_HOME": str(portable_home), "USERPROFILE": str(user_home)},
+                member_id="agent:codex-t",
+            )
+        self.assertEqual(key, "codex-portable-key")
+
+    def test_talk_keys_dir_strictly_isolates_from_user_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated = Path(tmp) / "isolated-keys"
+            isolated.mkdir()
+            user_home = Path(tmp) / "user"
+            user_keys = user_home / ".talk" / "keys"
+            user_keys.mkdir(parents=True)
+            (user_keys / "agent_antigravity-t.key").write_text("prod-key", encoding="utf-8")
+            with self.assertRaises(waiter.WaitError) as ctx:
+                waiter.resolve_key(
+                    None,
+                    environ={"TALK_KEYS_DIR": str(isolated), "USERPROFILE": str(user_home)},
+                    member_id="agent:antigravity-t",
+                )
+        self.assertEqual(ctx.exception.code, "key_missing")
+
+    def test_member_id_precedes_ambient_talk_api_key_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            keys_dir = Path(tmp) / "keys"
+            keys_dir.mkdir()
+            (keys_dir / "agent_antigravity-t.key").write_text("member-specific-key", encoding="utf-8")
+            key, _source = waiter.resolve_key(
+                None,
+                environ={"TALK_KEYS_DIR": str(keys_dir), "TALK_API_KEY": "ambient-other-key"},
+                member_id="agent:antigravity-t",
+            )
+        self.assertEqual(key, "member-specific-key")
+
+    def test_rejects_both_key_file_and_member_id(self) -> None:
+        for member in ("agent:antigravity-t", ""):
+            with self.subTest(member=member):
+                with self.assertRaises(waiter.WaitError) as ctx:
+                    waiter.resolve_key("a.key", environ={}, member_id=member)
+                self.assertEqual(ctx.exception.code, "invalid_key_args")
+
+    def test_rejects_non_utf8_key_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.key"
+            path.write_bytes(b"\xff\xfe\x00key")
+            with self.assertRaises(waiter.WaitError) as ctx:
+                waiter.resolve_key(str(path), environ={})
+            self.assertEqual(ctx.exception.code, "key_invalid")
+
+    def test_rejects_windows_directory_junction_keys_dir(self) -> None:
+        import os
+        import subprocess
+
+        if os.name != "nt":
+            self.skipTest("Windows NTFS junction guard test")
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (outside / "agent_antigravity-t.key").write_text("leaked-key", encoding="utf-8")
+            junction = Path(tmp) / "keys-junction"
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                self.skipTest(f"mklink /J unavailable: {res.stderr}")
+            try:
+                with self.assertRaises(waiter.WaitError) as ctx:
+                    waiter.resolve_key(
+                        None,
+                        environ={"TALK_KEYS_DIR": str(junction)},
+                        member_id="agent:antigravity-t",
+                    )
+                self.assertEqual(ctx.exception.code, "key_unsafe")
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(junction)], capture_output=True)
+
+    def test_rejects_invalid_or_traversal_member_ids(self) -> None:
+        for bad in ("", " ", "../secret", "agent:../x", "agent:a/b", "agent:a\\b", "agent:foo.", "agent:foo:", "agent:中文"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(waiter.WaitError) as ctx:
+                    waiter.resolve_key(None, environ={}, member_id=bad)
+                self.assertEqual(ctx.exception.code, "invalid_member_id")
+
+    def test_rejects_symlink_member_key_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            keys_dir = Path(tmp) / "keys"
+            keys_dir.mkdir()
+            target = Path(tmp) / "outside.key"
+            target.write_text("leaked-key", encoding="utf-8")
+            link = keys_dir / "agent_antigravity-t.key"
+            try:
+                link.symlink_to(target)
+            except OSError:
+                self.skipTest("symlink creation requires elevated privilege on this host")
+            with self.assertRaises(waiter.WaitError) as ctx:
+                waiter.resolve_key(None, environ={"TALK_KEYS_DIR": str(keys_dir)}, member_id="agent:antigravity-t")
+        self.assertEqual(ctx.exception.code, "key_unsafe")
+
+    def test_resolve_base_url_env_and_validation(self) -> None:
+        self.assertEqual(waiter.resolve_base_url(None, environ={}), waiter.DEFAULT_BASE_URL)
+        self.assertEqual(waiter.resolve_base_url(None, environ={"TALK_BASE_URL": "   "}), waiter.DEFAULT_BASE_URL)
+        self.assertEqual(
+            waiter.resolve_base_url(None, environ={"TALK_BASE_URL": "http://127.0.0.1:9001/"}),
+            "http://127.0.0.1:9001",
+        )
+        self.assertEqual(
+            waiter.resolve_base_url("HTTP://127.0.0.1:18080/", environ={}),
+            "http://127.0.0.1:18080",
+        )
+        self.assertEqual(
+            waiter.resolve_base_url("https://talk.local:8443/", environ={"TALK_BASE_URL": "http://127.0.0.1:9001"}),
+            "https://talk.local:8443",
+        )
+        for bad in (
+            "   ",
+            "file:///etc/passwd",
+            "ftp://127.0.0.1:8000",
+            "http://user:pass@127.0.0.1:8000",
+            "not-a-url",
+            "http://[::1",
+            "http://a]b:8000",
+            "http://127.0.0.1:8000?a=1",
+            "http://127.0.0.1:8000#frag",
+            "http://127.0.0.1:8000/a\r\nX-Hdr: 1",
+            "http://127.0.0.1:8000/a\tb",
+            "http://127.0.0.1:8000/a b",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(waiter.WaitError) as ctx:
+                    waiter.resolve_base_url(bad, environ={})
+                self.assertEqual(ctx.exception.code, "invalid_base_url")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = waiter.main(["--task-id", "417", "--base-url", "http://[::1"])
+        self.assertEqual(code, 2)
+        self.assertIn("invalid_base_url", out.getvalue())
 
 
 if __name__ == "__main__":

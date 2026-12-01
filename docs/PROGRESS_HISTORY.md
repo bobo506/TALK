@@ -1,5 +1,28 @@
 # 开发历史 · TALK
 
+## 2026-12-01 20:50 — 主动模式切片 A：Antigravity 桌面应用 0-token 后台自动唤醒与 `talk_wait_task` 通用化
+
+- 起因：用户提出将主动模式从 DSH 扩展适配至 Antigravity 桌面应用与 Codex 桌面 App，并确认按「切片 A（Antigravity 桌面应用 + `talk_wait_task` 通用化）→ 切片 B（Codex 桌面 App 探针与适配）」顺序串行推进。
+- 启动角色：Antigravity 会话（按用户明确授权执行编码自测与隔离实机唤醒验证，搭配独立只读复核子代理核查）。
+- 完成事项：
+  - **`scripts/talk_wait_task.py` 通用化与安全加固**：
+    - 新增可选 `--member-id` 参数（与 `--key-file` 互斥，均优先于环境变量 `TALK_API_KEY` / `TALK_WAIT_KEY_FILE`），按确定性顺序查找密钥文件：显式 `TALK_KEYS_DIR`（严格锁定目录不回退主目录，防止沙箱串读生产 Key）→ `TALK_HOME/data/keys` → `~/.talk/keys`，同时支持 `<stem>.key`、`<stem_underscored>.key` 与 `human:operator` 的 `operator.key`；严格正则校验成员 ID（禁止路径穿越与控制字符），拒绝符号链接目录/文件及越界解析（`code="key_unsafe"`），不打印任何 Key 正文。
+    - 新增 `resolve_base_url()`（优先级 `--base-url` > `TALK_BASE_URL` > `http://127.0.0.1:8000`），校验仅允许无用户凭据的 `http`/`https` 地址（阻止 `file://` 等非法 scheme）。
+  - **`bridges/talk_task_tools.py` 派发等待模板增强**：
+    - 扩展 `initiator_wait_plan(..., member_id=None, base_url=None)` 与 `delegate_task` 集成：对合法 `agent:*` 发起者自动生成可直接执行的 `--member-id <caller>` 命令；对非默认服务地址附带经白名单校验的 `--base-url`；对 `human:*` 或含非法/凭据字符的输入安全回退至 `--key-file <调用者自己的 Key 文件>`，保持 100% 向后兼容。
+  - **Antigravity 桌面应用真实隔离 E2E 唤醒验证**：
+    - 在隔离沙箱（独立 loopback 服务 + `TALK_KEYS_DIR` 隔离密钥，不碰生产 DB/Key/服务；用完移入 `D:\agent-trash\20261201-agy-active-e2e`）内由真实 `talk_delegate_task` 派发 3 个任务，在当前 Antigravity 桌面会话用原生 `run_command`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）启动 3 条后台等待命令后结束本轮，等待期 **0 模型调用**，3 条任务均在空闲状态下自动唤醒：
+      - 终态命中：`TALK_TASK_DONE task=1 status=succeeded workflow=submitted result=None elapsed=15s`（退出码 `0`）；
+      - 待澄清提醒：`TALK_TASK_ATTENTION task=2 status=running workflow=clarification_requested reason=clarification elapsed=15s`；
+      - 检查点超时：`TALK_TASK_TIMEOUT task=3 elapsed=10s`（退出码 `1`）。
+    - **实机定位关键边界**：Windows PowerShell 5.1 执行分号拼接命令时会把 `3`/`2`/`64` 等全部非零退出码折叠为 `1`，因此唤醒判别必须优先依据单行输出前缀（`TALK_TASK_DONE` / `TALK_TASK_ATTENTION` / `TALK_TASK_TIMEOUT` / `TALK_TASK_ERROR`）或追加 `; exit $LASTEXITCODE`。该边界已写入 `AGENTS.md` 与 `docs/guides/TERMINAL_MCP.md`。
+  - **文档同步**：更新 `AGENTS.md`、`docs/guides/TERMINAL_MCP.md`、`docs/guides/USER_MANUAL.md`、`README.md`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`（仅把 DSH 桌面端与 Antigravity 桌面应用标为已验证，`agy` CLI / Codex / KimiCode / WorkBuddy 明确保持未验证）。
+- 测试与独立复核：
+  - 新增 `MemberKeyAndBaseUrlTests`（含真实 Windows `mklink /J` NTFS 目录联接防护、符号链接拒绝、非 UTF-8 密钥容错、畸形 IPv6/非法端口/查询串/控制字符 URL 校验、`tests/test_talk_wait_task.py`）与 `test_agent_delegate_initiator_wait_command_runs_wait_script` + 安全命令模板断言（`tests/test_project_controller_mode.py`）；
+  - 独立只读对抗复核（`10eba970-7d94-4aa1-bd8b-d1cca390f5e1`）：首审指出 3 项 P1（Windows 目录联接 `is_junction()` 绕过、`resolve_base_url` 与 `_safe_wait_base_url` 畸形 IPv6/非法端口/查询串/控制字符/大写 scheme 边界）、1 项 P2（`member_id=""` 互斥漏检）与 1 项 Minor（非 UTF-8 密钥异常）→ 集中返修并补全对抗回归后，定向复验 **`APPROVED`**（独立复跑 `test_talk_wait_task` + `ControllerModeToolTests` + `test_talk_task_tools` **67 passed, 43 subtests passed**；前期 5 套件回归 **136 passed, 78 subtests passed**）。
+- 修改文件：`scripts/talk_wait_task.py`、`bridges/talk_task_tools.py`、`tests/test_talk_wait_task.py`、`tests/test_project_controller_mode.py`、`AGENTS.md`、`docs/guides/TERMINAL_MCP.md`、`docs/guides/USER_MANUAL.md`、`README.md`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
+- 边界与未验证：未改动任务状态机/数据库/权限；未碰生产 TALK 服务/DB/Key；Antigravity CLI（`agy 1.5.17`）与 Codex 桌面 App 均未在本次外推（Codex 桌面 App 作为下一步切片 B 独立探针与适配）。
+
 ## 2026-11-29 18:00 — 核心入口文档瘦身与历史归档（切片 3：路线图 #11）
 
 - 起因：用户确认仅执行路线图 `#11`（核心入口文档瘦身归档），暂不做 `#9/#10`（CI 与构建链对齐）及 `#3/#5/#6`（底层安全/迁移/并发改造），以降低后续新会话读取入口文档的上下文成本且保持零代码改动风险。
