@@ -18,16 +18,23 @@ from scripts.runner_installations import codex_recipe, workbuddy_recipe
 
 # Fresh portable databases have no runner registry. These rows describe
 # registration facts, not installed/logged-in state.
+CODEX_RUNNER_ID = "runner:codex-local"
+CODEX_PROVIDER_ID = "openai"
+CODEX_CONNECTION_REF = "native-codex-chatgpt-login"
+CODEX_UPGRADE_MODELS = (
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+)
 RUNNER_SEEDS = (
-    ("runner:codex-local", "codex", "Codex CLI"),
+    (CODEX_RUNNER_ID, "codex", "Codex CLI"),
     ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "kimi-code", "Kimi Code · K2.8 Preview 执行"),
     ("runner:dsh-deepseek-local", "dsh", "DeepSeek Harness CLI"),
     ("runner:antigravity-local", "antigravity", "Antigravity CLI"),
 )
-MODEL_SEEDS = (
-    ("runner:codex-local", "gpt-6.1-terra", "gpt-6.1-terra", "GPT-6.1 Terra", "openai", "native-codex-chatgpt-login"),
-    ("runner:codex-local", "gpt-6-astra", "gpt-6-astra", "GPT-6 Astra", "openai", "native-codex-chatgpt-login"),
-    ("runner:codex-local", "gpt-6.1-sol", "gpt-6.1-sol", "gpt-6.1-sol · xhigh", "openai", "native-codex-chatgpt-login"),
+MODEL_SEEDS = tuple(
+    (CODEX_RUNNER_ID, model_id, model_id, display_name, CODEX_PROVIDER_ID, CODEX_CONNECTION_REF)
+    for model_id, display_name in (("gpt-6.1-terra", "GPT-6.1 Terra"), *CODEX_UPGRADE_MODELS)
+) + (
     ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "kimi-for-coding", "kimi-code/kimi-for-coding", "K2.8 Preview", "managed:kimi-code", "native-kimi-code-managed-login"),
     ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "k3", "kimi-code/k3", "K3", "managed:kimi-code", "native-kimi-code-managed-login"),
     ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "k3.1-pro", "kimi-code/k3.1-pro", "K3.1 Pro", "managed:kimi-code", "native-kimi-code-managed-login"),

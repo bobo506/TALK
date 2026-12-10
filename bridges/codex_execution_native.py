@@ -40,7 +40,11 @@ class CodexNativeError(RuntimeError):
 
 MIN_SUPPORTED = (0, 163, 0)
 MAX_TESTED = (0, 169, 0)
-_VERSION_RE = re.compile(r"(?<![\w.])(\d+)\.(\d+)\.(\d+)(?![\w.+-])")
+_VERSION_RE = re.compile(
+    r"(?<![\w.])(\d+)\.(\d+)\.(\d+)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\w.+-])"
+)
 
 
 def parse_codex_version(text: str) -> tuple[int, int, int]:

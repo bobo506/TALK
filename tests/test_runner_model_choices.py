@@ -21,7 +21,9 @@ import unittest
 
 from sqlmodel import select
 
-from server.models import RunnerModelChoice, RunnerRegistry
+from scripts.codex_model_catalog import RegistrationError, register
+from scripts.portable_bootstrap import CODEX_RUNNER_ID, seed_runners
+from server.models import Member, Project, RunnerModelChoice, RunnerRegistry
 from tests.test_support import RouteTestCase
 
 RUNNER_ID = "runner:dsh-cli"
@@ -106,6 +108,65 @@ class RunnerModelChoiceTests(RouteTestCase):
                     )
                 ).all()
             )
+
+    def test_portable_codex_defaults_include_the_new_models_and_terra(self):
+        with self.session() as session:
+            admin = session.get(Member, "human:bobo")
+            session.add(Project(project_id="prj_portable", display_name="Portable", maintainer_member_id=admin.id))
+            session.commit()
+            seed_runners(session, admin, "prj_portable")
+            repeated = seed_runners(session, admin, "prj_portable")
+        self.assertEqual(repeated, {"runners": 0, "models": 0, "host": 0})
+        rows = self.get_choices(runner_id=CODEX_RUNNER_ID).json()
+        self.assertEqual(
+            {(row["model_id"], row["model_alias"], row["model_display_name"]) for row in rows},
+            {
+                ("gpt-6.1-terra", "gpt-6.1-terra", "GPT-6.1 Terra"),
+                ("gpt-6.2-astra", "gpt-6.2-astra", "GPT-6.2 Astra"),
+                ("gpt-6.2-sol", "gpt-6.2-sol", "GPT-6.2 Sol"),
+            },
+        )
+
+    def test_registering_gpt62_preserves_existing_choices_until_explicit_retirement(self):
+        with self.make_client() as client:
+            client.headers["X-API-Key"] = "bobo-key"
+            runner = client.post("/api/runners", json={
+                "runner_id": CODEX_RUNNER_ID, "runtime": "codex", "display_name": "Codex CLI",
+                "adapter_status": "adapted",
+            })
+            self.assertEqual(runner.status_code, 201, runner.text)
+            path = f"/api/runners/{CODEX_RUNNER_ID}/model-choices"
+            legacy = {}
+            for model in ("gpt-6-astra", "gpt-6.1-sol"):
+                response = client.post(path, json=self.choice_payload(
+                    model_id=model, model_alias=model, model_display_name=model,
+                    provider_id="openai", connection_ref="native-codex-chatgpt-login",
+                ))
+                self.assertEqual(response.status_code, 201, response.text)
+                legacy[model] = response.json()["choice_id"]
+
+            choices = register(client, CODEX_RUNNER_ID)
+            self.assertEqual(set(choices), {"gpt-6.2-astra", "gpt-6.2-sol"})
+            self.assertEqual(register(client, CODEX_RUNNER_ID), choices)
+            before = {row["model_id"]: row["choice_id"] for row in client.get(path).json()}
+            self.assertEqual(before, {**legacy, **choices})
+
+            for choice_id in legacy.values():
+                retired = client.patch(f"{path}/{choice_id}", json={"retired_at": "2026-12-09T00:00:00Z"})
+                self.assertEqual(retired.status_code, 200, retired.text)
+            self.assertEqual({row["choice_id"] for row in client.get(path).json()}, set(choices.values()))
+            all_rows = client.get(path, params={"include_retired": True}).json()
+            self.assertEqual({row["choice_id"] for row in all_rows if row["retired_at"]}, set(legacy.values()))
+
+            retired_target = client.patch(f"{path}/{choices['gpt-6.2-sol']}",
+                                          json={"retired_at": "2026-12-09T00:00:00Z"})
+            self.assertEqual(retired_target.status_code, 200, retired_target.text)
+            with self.assertRaisesRegex(RegistrationError, r"gpt-6\.2-sol.*已下架"):
+                register(client, CODEX_RUNNER_ID)
+
+            client.headers["X-API-Key"] = "worker-key"
+            with self.assertRaisesRegex(RegistrationError, "人类操作员"):
+                register(client, CODEX_RUNNER_ID)
 
     # ── 新建与稳定 choice_id ─────────────────────────────────────────
 

@@ -14,7 +14,11 @@ def fake_cli(version, root=ROOT, help_text=EXEC):
             'exec': help_text}[args[1]])
     return run
 
-@pytest.mark.parametrize('text,expected', [('codex-cli 0.169.0', (0,169,0)), ('codex 0.164.0', (0,164,0))])
+@pytest.mark.parametrize('text,expected', [
+    ('codex-cli 0.169.0', (0,169,0)),
+    ('codex 0.164.0', (0,164,0)),
+    ('codex-cli 0.174.0-alpha.17', (0,174,0)),
+])
 def test_parse(text, expected):
     assert parse_codex_version(text) == expected
 
@@ -39,8 +43,9 @@ def test_supported(version):
     assert result['allowed'] and result['warning'] is None
     assert all(result['capabilities'].values())
 
-def test_newer_warning():
-    assert probe('0.170.0')['warning'] == 'codex_version_untested'
+@pytest.mark.parametrize('version', ['0.170.0', '0.174.0-alpha.17'])
+def test_newer_warning(version):
+    assert probe(version)['warning'] == 'codex_version_untested'
 
 def test_capabilities_and_missing():
     assert all(detect_capabilities(ROOT, EXEC).values())
