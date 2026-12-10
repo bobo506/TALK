@@ -142,7 +142,7 @@ test("静态弹窗语义及项目角色加载入口", () => {
   assert.match(modal, /id="runner-onboarding-action"[^>]*class="room-primary-btn"/);
   assert.match(html, /workspace\.css\?v=20261117-roles-restyle/);
   assert.match(html, /workspace\.js\?v=20261124-antigravity-host/);
-  assert.match(html, /app\.js\?v=20261124-antigravity-mcp/);
+  assert.match(html, /app\.js\?v=20261210-project-task-number/);
   const app = fs.readFileSync(require.resolve("../web/app.js"), "utf8");
   assert.match(app.slice(app.indexOf("async function loadProjectAgents()"), app.indexOf("async function loadProjectTasks(")), /projectAgents = loaded;[\s\S]*maybeShowRunnerOnboarding\(\)/);
 });

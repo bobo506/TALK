@@ -960,7 +960,7 @@ function renderTaskHallBrief() {
   heading.textContent = "任务交办内容";
   const title = document.createElement("span");
   title.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
-  title.textContent = task.title || `任务 #${task.id}`;
+  title.textContent = task.title || `任务 #${task.project_task_number ?? task.id}`;
   const status = document.createElement("span");
   status.textContent = taskStatusMeta(task).label;
   const toggle = document.createElement("button");
@@ -1127,7 +1127,8 @@ function renderTaskDetailsPanel() {
 
   notifyWorkbuddyTaskFailure(task, activeProjectId);
 
-  taskDetailsTitle.textContent = task.title || `任务 #${task.id}`;
+  const displayNumber = task.project_task_number ?? task.id;
+  taskDetailsTitle.textContent = task.title || `任务 #${displayNumber}`;
   taskDetailsStatus.innerHTML = "";
   const meta = taskStatusMeta(task);
   const badge = document.createElement("span");
@@ -1138,6 +1139,11 @@ function renderTaskDetailsPanel() {
   const people = document.createElement("div");
   people.textContent = `发起人 ${workspaceMemberName(task.created_by)}`;
   taskDetailsMeta.appendChild(people);
+  if (displayNumber !== task.id) {
+    const reference = document.createElement("div");
+    reference.textContent = `任务 ID #${task.id}`;
+    taskDetailsMeta.appendChild(reference);
+  }
   taskDetailsContent.textContent = task.content || "";
   taskDetailsPanel.querySelectorAll(".task-governance-card").forEach((node) => node.remove());
   renderWorkspaceTaskStory(task);
@@ -1371,7 +1377,8 @@ function taskOptionLabel(task) {
   // 旧任务没有编号前缀时保持原有“#编号 · 名称”的兼容展示，不回写历史数据。
   const title = String(task.title || "").trim();
   const name = title || String(task.content || "").split("\n")[0].trim() || "未命名";
-  const numbered = title.startsWith(`${task.id}-`) ? name : `#${task.id} · ${name}`;
+  const number = task.project_task_number ?? task.id;
+  const numbered = title.startsWith(`${number}-`) ? name : `#${number} · ${name}`;
   return `${numbered} · ${taskKindLabel(task.task_kind)}`;
 }
 
@@ -1445,7 +1452,7 @@ function setTaskCreateOpen(open, { parentRoot = null } = {}) {
   taskCreateParentRoot = parentRoot;
   const project = getActiveProject();
   taskCreateProject.textContent = project
-    ? `${project.display_name} · ${project.project_id}${parentRoot ? ` · 根任务 #${parentRoot.id}` : ""}`
+    ? `${project.display_name} · ${project.project_id}${parentRoot ? ` · 根任务 #${parentRoot.project_task_number ?? parentRoot.id}` : ""}`
     : "";
   taskCreateDelegation.checked = false;
   taskCreateMilestone.checked = false;

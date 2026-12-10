@@ -125,6 +125,8 @@ def init_db() -> None:
             conn.exec_driver_sql("ALTER TABLE agent_tasks ADD COLUMN schedule_id INTEGER REFERENCES agent_task_schedules(id)")
         if "project_id" not in task_columns:
             conn.exec_driver_sql("ALTER TABLE agent_tasks ADD COLUMN project_id TEXT REFERENCES projects(project_id)")
+        if "project_task_number" not in task_columns:
+            conn.exec_driver_sql("ALTER TABLE agent_tasks ADD COLUMN project_task_number INTEGER")
         if "hall_group_id" not in task_columns:
             conn.exec_driver_sql("ALTER TABLE agent_tasks ADD COLUMN hall_group_id TEXT REFERENCES groups(id)")
         if "workflow_status" not in task_columns:
@@ -673,6 +675,10 @@ def init_db() -> None:
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_instance_id ON agent_tasks (instance_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_schedule_id ON agent_tasks (schedule_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_project_id ON agent_tasks (project_id)")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_tasks_project_task_number "
+            "ON agent_tasks (project_id, project_task_number)"
+        )
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_parent_task_id ON agent_tasks (parent_task_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_root_task_id ON agent_tasks (root_task_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_tasks_delegation_depth ON agent_tasks (delegation_depth)")

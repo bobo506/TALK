@@ -18,6 +18,12 @@ test('已归一化标题直接复用，不重复拼编号', () => {
   assert.equal(label, '61-统一任务标题 · 执行工作');
 });
 
+test('项目内编号与全局 ID 不同时，任务选项使用项目内编号', () => {
+  const task = {id: 812, project_task_number: 1, task_kind: 'general', title: '1-新任务'};
+  assert.equal(context.taskOptionLabel(task), '1-新任务 · 普通任务');
+  assert.equal(context.taskOptionLabel({...task, title: null, content: '第一行'}), '#1 · 第一行 · 普通任务');
+});
+
 test('旧任务无编号前缀时保持 #编号 兼容展示', () => {
   const label = context.taskOptionLabel({id: 54, task_kind: 'general', title: '前端：任务列表显示执行耗时', content: '正文'});
   assert.equal(label, '#54 · 前端：任务列表显示执行耗时 · 普通任务');

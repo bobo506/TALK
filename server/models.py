@@ -2524,10 +2524,14 @@ def resolve_target_binding_snapshot(
 
 class AgentTask(SQLModel, table=True):
     __tablename__ = "agent_tasks"
+    __table_args__ = (
+        Index("uq_agent_tasks_project_task_number", "project_id", "project_task_number", unique=True),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     schedule_id: Optional[int] = Field(default=None, foreign_key="agent_task_schedules.id", index=True)
     project_id: Optional[str] = Field(default=None, foreign_key="projects.project_id", index=True)
+    project_task_number: Optional[int] = None  # 历史任务沿用已有的显示编号。
     hall_group_id: Optional[str] = Field(default=None, foreign_key="groups.id", index=True, unique=True)
     parent_task_id: Optional[int] = Field(default=None, foreign_key="agent_tasks.id", index=True)
     root_task_id: Optional[int] = Field(default=None, foreign_key="agent_tasks.id", index=True)
@@ -3407,6 +3411,7 @@ class AgentTaskOut(BaseModel):
     id: int
     schedule_id: Optional[int]
     project_id: Optional[str]
+    project_task_number: Optional[int] = None
     hall_group_id: Optional[str]
     parent_task_id: Optional[int]
     root_task_id: Optional[int]
