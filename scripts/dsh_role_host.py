@@ -16,9 +16,9 @@ from scripts import role_service_host as rsh
 from scripts.dsh_connections import (
     DIMENSIONS,
     ConnectionSetupError,
-    connection_command,
     connection_environment,
     resolve_connection,
+    resolved_connection_command,
     validate_command,
 )
 from scripts.kimi_role_setup import _local_facts
@@ -219,9 +219,8 @@ class DshRoleHost(rsh.HostManager):
             if self.workspace_context is not None:
                 self._workspace_check_file(home / ("model-" + model_alias + ".patch.yml"), home)
             _ensure_model_patch(home, binding, secret)
-            validate_command(entry, binding, self.task_profile, which=shutil.which, secret=secret,
-                native_home=native_home)
-            template = connection_command(entry, binding, self.task_profile, native_home=native_home)
+            template = resolved_connection_command(entry, binding, self.task_profile,
+                secret=secret, native_home=native_home)
         except ConnectionSetupError as exc:
             raise rsh.HostError(exc.code, "DSH 连接或模型映射不可用") from None
         self._active_connection = entry

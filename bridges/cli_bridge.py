@@ -2913,6 +2913,14 @@ async def run_cli_command(
     if prompt_transport not in PROMPT_TRANSPORTS:
         raise ValueError(f"prompt transport must be one of: {', '.join(sorted(PROMPT_TRANSPORTS))}")
     args = resolve_command_executable(args)
+    process_options = {}
+    if os.name == "nt" and Path(args[0]).name.lower() == "dsh.cmd":
+        from scripts.runner_installations import dsh_desktop_command
+
+        if desktop := dsh_desktop_command(args[0]):
+            # Preserve literal arguments when the role path contains shell characters.
+            args = [*desktop, *args[1:]]
+            process_options["env"] = dict(os.environ, ELECTRON_RUN_AS_NODE="1")
 
     stdin = asyncio.subprocess.PIPE if prompt_transport == "stdin" else asyncio.subprocess.DEVNULL
     if prompt_transport == "argv":
@@ -2924,6 +2932,7 @@ async def run_cli_command(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(cwd),
+        **process_options,
     )
 
     try:

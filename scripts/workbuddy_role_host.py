@@ -9,6 +9,7 @@ ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0,str(ROOT))
 from scripts import role_service_host as rsh
+from scripts.runner_installations import WORKBUDDY_NAMES, workbuddy_launcher, workbuddy_runtime
 
 
 class Drained(Exception):
@@ -104,8 +105,11 @@ def main(argv=None):
                 raise rsh.HostError("workspace_context_invalid", "workspace runner mismatch")
         except (rsh.HostError, ValueError, TypeError) as exc:
             raise rsh.HostError("workspace_context_invalid", "invalid workspace context") from exc
-    exe=Path(args.workbuddy_executable).resolve();models=Path(args.workbuddy_models_home).resolve()
-    if not exe.is_file() or exe.name.lower()!="workbuddy.exe":
+    configured = Path(args.workbuddy_executable).resolve()
+    models = Path(args.workbuddy_models_home).resolve()
+    exe = (workbuddy_runtime(configured) or workbuddy_runtime(workbuddy_launcher())
+           if configured.name.lower() in WORKBUDDY_NAMES else None)
+    if not exe:
         raise rsh.HostError("workbuddy_source_missing")
     plan={"schema":"talk-workbuddy-host-plan-1","mode":"apply" if args.apply else "dry_run",
         "project_id":args.project,"member_id":args.member,"executable":str(exe),"models_home":str(models),

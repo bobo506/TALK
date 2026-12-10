@@ -123,7 +123,8 @@ class DshRoleSetupTest(unittest.TestCase):
                 self.assert_failure(code)
 
     def test_missing_cli_secret_and_tools(self):
-        self.assert_failure('native_cli_missing', which=lambda _: None)
+        with patch.object(setup.connections, 'dsh_desktop_cli', return_value=None):
+            self.assert_failure('native_cli_missing', which=lambda _: None)
         self.assert_failure('dsh_connection_secret_missing', env={})
         del self.entry['tools_command_template']
         self.assert_failure('dsh_command_invalid')

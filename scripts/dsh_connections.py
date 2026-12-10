@@ -7,6 +7,8 @@ import shlex
 import shutil
 import string
 
+from scripts.runner_installations import DSH_NAMES, dsh_desktop_cli, dsh_on_path
+
 ENV_NAME = re.compile(r'TALK_DSH_CONNECTION_[A-Z0-9_]+_API_KEY\Z')
 TARGET_ENV_NAME = re.compile(r'[A-Z][A-Z0-9_]*_API_KEY\Z')
 SAFE_TOKEN = re.compile(r'[A-Za-z0-9._:/@\-]+\Z')
@@ -94,17 +96,21 @@ def resolve_connection(config, binding):
     return dict(entry)
 
 
-def connection_command(entry, binding, profile, native_home=None):
+def _connection_parts(entry, binding, profile, native_home):
     if profile not in PROFILES:
         _fail('dsh_task_profile_invalid')
     template = entry.get('command_template' if profile == 'review' else 'tools_command_template')
-    _template_parts(template, require_model_id=entry.get('auth_type') != 'native')
-    command = template.replace('{model_id}', binding['model_id'])
+    parts = _template_parts(template, require_model_id=entry.get('auth_type') != 'native')
+    parts = [part.replace('{model_id}', binding['model_id']) for part in parts]
     if native_home is not None:
-        command = command.replace('{native_home}', str(native_home))
-    if '{native_home}' in command:
+        parts = [part.replace('{native_home}', str(native_home)) for part in parts]
+    if any('{native_home}' in part for part in parts):
         _fail('dsh_command_invalid')
-    return command
+    return parts
+
+
+def connection_command(entry, binding, profile, native_home=None):
+    return shlex.join(_connection_parts(entry, binding, profile, native_home))
 
 
 def _native_secret(name, environ=None):
@@ -133,16 +139,30 @@ def connection_environment(entry, environ=None):
     return {entry['target_api_key_env']: value}
 
 
-def validate_command(entry, binding, profile='tools', *, which=shutil.which, secret=None, native_home=None):
-    command = connection_command(entry, binding, profile, native_home=native_home).replace('{model}', binding['model_alias'])
-    try:
-        parts = shlex.split(command, posix=True)
-    except ValueError:
-        _fail('dsh_command_invalid')
-    _check_argv(parts, secret)
-    if not which(parts[0]):
+def _launch_parts(entry, binding, profile, which, secret, native_home):
+    parts = _connection_parts(entry, binding, profile, native_home)
+    token = parts[0].replace('{model}', binding['model_alias'])
+    # A bare official CLI name selects the local installation. An existing
+    # absolute override wins, and missing custom wrappers fail as configured.
+    bare = token.lower() in DSH_NAMES
+    found = (dsh_desktop_cli() or which(token) or dsh_on_path(which)) if bare else which(token)
+    if not found and os.path.isabs(token) and os.path.basename(token).lower() in DSH_NAMES:
+        found = dsh_desktop_cli() or dsh_on_path(which)
+    if not found:
         _fail('native_cli_missing')
+    if isinstance(found, str) and os.path.isabs(found):
+        parts[0] = found
+    _check_argv([part.replace('{model}', binding['model_alias']) for part in parts], secret)
     return parts
+
+
+def validate_command(entry, binding, profile='tools', *, which=shutil.which, secret=None, native_home=None):
+    parts = _launch_parts(entry, binding, profile, which, secret, native_home)
+    return [part.replace('{model}', binding['model_alias']) for part in parts]
+
+
+def resolved_connection_command(entry, binding, profile, *, secret=None, native_home=None):
+    return shlex.join(_launch_parts(entry, binding, profile, shutil.which, secret, native_home))
 
 
 def validate_dsh_config(config):

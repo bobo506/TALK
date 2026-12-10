@@ -55,10 +55,16 @@ def _role(db, project, member):
 
 
 def executable(config):
+    from scripts.runner_installations import codex_executable
+
     recipe = config.get('codex')
-    value = recipe.get('executable') if isinstance(recipe, dict) and recipe.get('enabled') is True else None
-    if (not isinstance(value, str) or not Path(value).is_absolute()
-            or Path(value).name.lower() not in ('codex.exe', 'codex') or not Path(value).is_file()):
+    if recipe is None:
+        value = codex_executable()
+    elif isinstance(recipe, dict) and recipe.get('enabled') is True:
+        value = codex_executable(recipe.get('executable'), discover_first=recipe.get('auto_discover') is True)
+    else:
+        raise SetupError('native_cli_missing')
+    if not value:
         raise SetupError('native_cli_missing')
     return str(Path(value).resolve())
 

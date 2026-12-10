@@ -14,6 +14,7 @@ if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from scripts import portable_paths as paths
+from scripts.runner_installations import codex_recipe, workbuddy_recipe
 
 # Fresh portable databases have no runner registry. These rows describe
 # registration facts, not installed/logged-in state.
@@ -55,54 +56,8 @@ WORKBUDDY_MODELS = tuple(
 )
 
 
-def workbuddy_recipe():
-    """Detect only documented installation locations; never inspect private data."""
-    profile = os.environ.get("USERPROFILE")
-    if not profile or not Path(profile).is_absolute():
-        return None
-    models_home = Path(profile) / ".workbuddy"
-    # The CDP bridge requires models.json, without needing to read its contents here.
-    if not models_home.is_dir() or not (models_home / "models.json").is_file():
-        return None
-    candidates = [os.environ.get("WORKBUDDY_EXE")]
-    for name in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
-        base = os.environ.get(name)
-        if base and Path(base).is_absolute():
-            suffix = ("Programs", "WorkBuddy", "WorkBuddy.exe") if name == "LOCALAPPDATA" else ("WorkBuddy", "WorkBuddy.exe")
-            candidates.append(str(Path(base).joinpath(*suffix)))
-    for candidate in candidates:
-        if candidate:
-            executable = Path(candidate)
-            if executable.is_absolute() and executable.is_file():
-                return {"executable": str(executable), "models_home": str(models_home)}
-    return None
-
-
 def runner_recipes():
     """Host recipes needed to start dynamic roles; no secrets or dev absolute paths."""
-    import shutil
-    candidates = [shutil.which(name) for name in ("codex.exe", "codex", "codex.cmd")]
-    codex = None
-    shims = []
-    for candidate in candidates:
-        if not candidate:
-            continue
-        path = Path(candidate)
-        if not path.is_absolute() or not path.is_file():
-            continue
-        if path.name.lower() in ("codex.exe", "codex"):
-            codex = str(path)
-            break
-        if path.suffix.lower() in (".cmd", ".bat"):
-            shims.append(path)
-    if codex is None:
-        for shim in shims:
-            package = shim.parent / "node_modules" / "@openai" / "codex"
-            preferred = package / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe"
-            matches = [preferred] if preferred.is_file() else sorted(package.rglob("codex.exe"))
-            codex = next((str(path) for path in matches if path.is_file()), None)
-            if codex:
-                break
     recipes = {
         "kimi": {"enabled": True, "task_profiles": {}},
         "dsh": {
@@ -125,8 +80,9 @@ def runner_recipes():
             },
         },
     }
+    codex = codex_recipe()
     if codex:
-        recipes["codex"] = {"enabled": True, "executable": codex}
+        recipes["codex"] = codex
     from scripts.antigravity_role_setup import antigravity_recipe
     antigravity = antigravity_recipe()
     if antigravity:

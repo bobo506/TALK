@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from scripts.runner_installations import WORKBUDDY_NAMES
+
 VERSION = "2.161.0"
 MAX_BYTES = 64 * 1024 * 1024
 SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -113,7 +115,7 @@ def resolve_launch(command: Sequence[str], workdir: Path, binding: Mapping[str, 
     if str(binding.get("model_alias", "")).startswith("workbuddy-acp:"):
         raise WorkBuddyNativeError("workbuddy_builtin_execution_session_unsupported")
     argv = list(map(str, command))
-    if len(argv) < 4 or Path(argv[0]).name.lower() != "workbuddy.exe" or Path(argv[1]).name != "codebuddy":
+    if len(argv) < 4 or Path(argv[0]).name.lower() not in WORKBUDDY_NAMES or Path(argv[1]).name != "codebuddy":
         raise WorkBuddyNativeError("workbuddy_command_unsupported")
     if canonical(argv[1]).parts[-3:] != ("cli", "bin", "codebuddy"):
         raise WorkBuddyNativeError("workbuddy_entry_unsupported")

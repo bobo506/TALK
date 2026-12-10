@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from bridges import cli_bridge
+from scripts.runner_installations import workbuddy_runtime
 
 
 def build_command(executable: Path, model: str, *, tools: str, effort: str | None = None) -> list[str]:
@@ -195,8 +196,8 @@ async def run_bridge(args: argparse.Namespace) -> None:
         await cli_bridge.run_bridge(args)
         return
     prepare_environment(args)
-    executable = Path(args.workbuddy_executable).resolve()
-    if not executable.is_file():
+    executable = workbuddy_runtime(Path(args.workbuddy_executable).resolve())
+    if not executable:
         raise ValueError("workbuddy_executable_missing")
     if not args.workbuddy_model or not args.workbuddy_model.startswith("custom-local:"):
         raise ValueError("workbuddy_explicit_model_required")

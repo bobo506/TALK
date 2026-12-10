@@ -941,6 +941,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn(str(key),argv);self.assertNotIn("fixture-secret",argv)
         self.assertEqual(argv[argv.index("--workbuddy-display-name")+1],"created")
         self.assertIn("agent_new",self.runtime.hosts["agent:new"]["spec"]["health_file"])
+    def test_workbuddy_discovers_an_install_added_after_project_creation(self):
+        keys = Path(self.config["key_root"])
+        keys.mkdir()
+        runtime.key_file_path(keys, "agent:new").write_text("fixture-secret", encoding="utf-8")
+        role = {"member_id": "agent:new", "binding_state": "bound", "runner": {"runtime": "workbuddy"}}
+        detected = {"executable": str(self.root / "WorkBuddy.exe"), "models_home": str(self.root / "models")}
+        self.assertNotIn("workbuddy", self.config)
+        with patch("scripts.runner_installations.workbuddy_recipe", side_effect=[None, detected]):
+            self.assertIsNone(self.runtime.workbuddy_spec(role))
+            argv = self.runtime.workbuddy_spec(role)["argv"]
+        self.assertEqual(argv[argv.index("--workbuddy-executable") + 1], detected["executable"])
+        self.assertNotIn("workbuddy", self.config)
     def test_identity_mismatch_cannot_spawn_and_does_not_block_other_host(self):
         keys=Path(self.config["key_root"]);keys.mkdir();runtime.key_file_path(keys,"agent:new").write_text("fixture-secret",encoding="utf-8")
         self.config["workbuddy"]={"executable":"unused","models_home":"unused"};self.config["hosts"]=[self.spec()]

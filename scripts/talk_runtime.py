@@ -328,6 +328,7 @@ def load_config(path):
         if (not isinstance(codex_recipe, dict) or type(codex_recipe.get("enabled")) is not bool
                 or not isinstance(codex_recipe.get("executable"), str)
                 or not Path(codex_recipe["executable"]).is_absolute()
+                or type(codex_recipe.get("auto_discover", False)) is not bool
                 or not isinstance(codex_recipe.get("task_profiles", {}), dict)
                 or any(not isinstance(member, str) or not member or profile not in ("review", "tools")
                     for member, profile in codex_recipe.get("task_profiles", {}).items())):
@@ -661,8 +662,11 @@ class TalkRuntime:
         context = self.workspace_role_context(role)
         member, runner = context["member_id"], context["runner"]
         if runner == "workbuddy":
-            recipe = self.config.get("workbuddy")
-            if not recipe or role.get("archived") or role.get("binding_state") != "bound":
+            if role.get("archived") or role.get("binding_state") != "bound":
+                return None
+            from scripts.runner_installations import workbuddy_recipe
+            recipe = self.config.get("workbuddy") or workbuddy_recipe()
+            if not recipe:
                 return None
             spec = None
         else:
@@ -695,11 +699,14 @@ class TalkRuntime:
         return spec
 
     def workbuddy_spec(self, role):
-        recipe = self.config.get("workbuddy")
-        if not recipe or role.get("archived") or role.get("binding_state") != "bound" or role.get("runner", {}).get("runtime") != "workbuddy":
+        if role.get("archived") or role.get("binding_state") != "bound" or role.get("runner", {}).get("runtime") != "workbuddy":
             return None
         if rsh.is_workspace_v1(role):
             return self.workspace_spec(role)
+        from scripts.runner_installations import workbuddy_recipe
+        recipe = self.config.get("workbuddy") or workbuddy_recipe()
+        if not recipe:
+            return None
         member = role["member_id"]
         key = Path(recipe.get("key_files", {}).get(member) or key_file_path(Path(self.config["key_root"]), member))
         if not key.is_file():

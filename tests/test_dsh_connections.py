@@ -1,4 +1,7 @@
 import unittest
+import shlex
+from pathlib import Path
+from unittest.mock import patch
 
 from scripts import dsh_connections as dsh
 
@@ -82,6 +85,23 @@ class DshConnectionsTest(unittest.TestCase):
         self.config['dsh']['connections'] = {'other': self.entry}
         with self.assertRaises(dsh.ConnectionSetupError):
             dsh.validate_dsh_config(self.config)
+
+    def test_auto_discovery_prefers_desktop_and_preserves_a_live_override(self):
+        desktop = str(Path.cwd() / 'App Path' / 'dsh.cmd')
+        pinned = str(Path.cwd() / 'Pinned' / 'dsh.cmd')
+        template = 'dsh.cmd --profile headless --patch {native_home}/model-{model}.patch.yml --id {model_id}'
+        home = (Path.cwd() / 'role with spaces').as_posix()
+        with patch.object(dsh, 'dsh_desktop_cli', return_value=desktop), \
+             patch.object(dsh.shutil, 'which', side_effect=lambda name: pinned if name == pinned else None):
+            for head, expected in (('dsh.cmd', desktop), (shlex.quote(pinned), pinned)):
+                self.entry['tools_command_template'] = head + template[len('dsh.cmd'):]
+                command = dsh.resolved_connection_command(self.entry, self.binding, 'tools', native_home=home)
+                self.assertEqual(shlex.split(command), [expected, '--profile', 'headless', '--patch',
+                    home + '/model-{model}.patch.yml', '--id', 'model-id'])
+            stale = str(Path.cwd() / 'retired' / 'dsh.cmd')
+            self.entry['tools_command_template'] = shlex.quote(stale) + template[len('dsh.cmd'):]
+            self.assertEqual(shlex.split(dsh.resolved_connection_command(
+                self.entry, self.binding, 'tools', native_home=home))[0], desktop)
 
 
 if __name__ == '__main__':

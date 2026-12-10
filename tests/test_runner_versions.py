@@ -19,6 +19,7 @@ class VersionTests(unittest.TestCase):
 
     def test_parsing(self):
         for runtime, output, expected in [("codex", "codex-cli 0.164.0\n", "0.164.0"),
+                                           ("codex", "codex-cli 0.174.0-alpha.17", "0.174.0-alpha.17"),
                                            ("kimi-code", "kimi version 2.0.2", "2.0.2"),
                                            ("dsh", "dsh 0.2.1-rc.5", "0.2.1-rc.5")]:
             self.assertEqual(versions.parse_version(runtime, output), expected)
@@ -33,16 +34,16 @@ class VersionTests(unittest.TestCase):
             self.assertEqual(versions.compare_versions(detected, adapted), expected)
 
     def test_probe_failures(self):
-        with patch.object(versions.shutil, "which", return_value=None):
+        with patch.object(versions, "codex_executable", return_value=None):
             result = versions.get_version("codex")
             self.assertEqual((result["status"], result["probe_status"]), ("unknown", "missing"))
         versions.clear_cache()
-        with patch.object(versions.shutil, "which", return_value="codex"), patch.object(versions.subprocess, "run", side_effect=subprocess.TimeoutExpired("codex", 3)):
+        with patch.object(versions, "codex_executable", return_value="codex"), patch.object(versions.subprocess, "run", side_effect=subprocess.TimeoutExpired("codex", 3)):
             result = versions.get_version("codex")
             self.assertEqual((result["status"], result["detail"]), ("unknown", "探测超时"))
             self.assertEqual(result["probe_status"], "error")
         versions.clear_cache()
-        with patch.object(versions.shutil, "which", side_effect=OSError()):
+        with patch.object(versions, "codex_executable", side_effect=OSError()):
             self.assertEqual(versions.get_version("codex")["probe_status"], "error")
 
     def test_cli_probe_outcomes(self):
@@ -52,7 +53,7 @@ class VersionTests(unittest.TestCase):
             (subprocess.CompletedProcess([], 0, stdout=b"codex-cli 0.164.0", stderr=b""), "0.164.0", "match", "ok"),
         ]
         for outcome, detected, status, probe_status in cases:
-            with self.subTest(probe_status=probe_status, outcome=outcome), patch.object(versions.shutil, "which", return_value="codex"), patch.object(versions.subprocess, "run", return_value=outcome):
+            with self.subTest(probe_status=probe_status, outcome=outcome), patch.object(versions, "codex_executable", return_value="codex"), patch.object(versions.subprocess, "run", return_value=outcome):
                 versions.clear_cache()
                 result = versions.get_version("codex")
                 self.assertEqual((result["detected_version"], result["status"], result["probe_status"]), (detected, status, probe_status))
@@ -74,16 +75,18 @@ class VersionTests(unittest.TestCase):
             self.assertEqual(kwargs["timeout"], 5)
             observed["config"] = config
             return subprocess.CompletedProcess(args, 0, stdout=b"2.165.0\n", stderr=b"")
-        exe = Path(versions.os.environ.get("LOCALAPPDATA", "")) / "Programs/WorkBuddy/WorkBuddy.exe"
-        asar = exe.parent / "resources/app.asar"
-        checked = []
-        def is_file(path):
-            checked.append(path)
-            return path in (exe, asar)
-        with patch.object(Path, "is_file", autospec=True, side_effect=is_file), patch.object(versions.subprocess, "run", side_effect=run) as process, patch.object(versions, "_probe_workbuddy_desktop", return_value=("5.8.3", "")):
-            result = versions.get_version("workbuddy")
-        self.assertEqual(checked, [exe, asar])
-        self.assertEqual(Path(process.call_args.args[0][1]), asar / "cli/bin/codebuddy")
+        with tempfile.TemporaryDirectory() as root:
+            launcher = Path(root) / "WorkBuddy.exe"
+            launcher.touch()
+            exe = launcher.parent / "versions/5.12.3/WorkBuddy-app.exe"
+            asar = exe.parent / "resources/app.asar"
+            asar.parent.mkdir(parents=True)
+            exe.touch()
+            asar.touch()
+            with patch.object(versions, "workbuddy_launcher", return_value=launcher), patch.object(versions.subprocess, "run", side_effect=run) as process, patch.object(versions, "_probe_workbuddy_desktop", return_value=("5.8.3", "")):
+                result = versions.get_version("workbuddy")
+            self.assertEqual(Path(process.call_args.args[0][0]), exe)
+            self.assertEqual(Path(process.call_args.args[0][1]), asar / "cli/bin/codebuddy")
         self.assertEqual((result["detected_version"], result["status"], result["adapted_version"]),
                          ("2.165.0", "match", "2.165.0"))
         self.assertFalse(observed["config"].exists())
@@ -120,21 +123,23 @@ class VersionTests(unittest.TestCase):
             self.assertTrue(detail)
 
     def test_workbuddy_probe_failures(self):
-        for files, probe_status in [([False], "missing"), ([True, False], "error")]:
-            with self.subTest(files=files), patch.dict(versions.os.environ, {"LOCALAPPDATA": "test-root"}), patch.object(Path, "is_file", side_effect=files):
-                self.assertEqual(versions._probe_workbuddy(), (None, "未找到 WorkBuddy", probe_status))
+        with patch.object(versions, "workbuddy_launcher", return_value=None):
+            self.assertEqual(versions._probe_workbuddy(), (None, "未找到 WorkBuddy", "missing"))
+        with patch.object(versions, "workbuddy_launcher", return_value=Path("missing/WorkBuddy.exe")):
+            self.assertEqual(versions._probe_workbuddy(), (None, "未找到 WorkBuddy 内置 CLI", "error"))
         cases = [
             (subprocess.TimeoutExpired("workbuddy", 5), "探测超时"),
             (subprocess.CompletedProcess([], 1, stdout=b"", stderr=b""), "版本命令执行失败"),
             (subprocess.CompletedProcess([], 0, stdout=b"no version", stderr=b""), "无法解析版本"),
         ]
         for outcome, detail in cases:
-            with self.subTest(detail=detail), patch.dict(versions.os.environ, {"LOCALAPPDATA": "test-root"}), patch.object(Path, "is_file", return_value=True):
+            exe = Path(tempfile.gettempdir()) / "WorkBuddy.exe"
+            with self.subTest(detail=detail), patch.object(versions, "workbuddy_launcher", return_value=exe), patch.object(Path, "is_file", return_value=True):
                 options = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
                 with patch.object(versions.subprocess, "run", **options):
                     self.assertEqual(versions._probe_workbuddy(), (None, detail, "error"))
         with patch.dict(versions.os.environ, {}, clear=True):
-            self.assertEqual(versions._probe_workbuddy()[2], "error")
+            self.assertEqual(versions._probe_workbuddy()[2], "missing")
 
     def test_cache_and_clear(self):
         with patch.object(versions, "_probe", return_value=("0.164.0", "", "ok")) as probe:

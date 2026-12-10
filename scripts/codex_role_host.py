@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from scripts import role_service_host as rsh
+from scripts.runner_installations import codex_executable
 
 
 class Drained(Exception):
@@ -45,9 +46,9 @@ def task_temp_directory(project_root):
 
 
 def host_spec(config, role):
-    """Pure public recipe. Identity and private Key are checked by the caller."""
+    """Resolve the public launcher. Identity and private Key are checked by the caller."""
     recipe = config.get('codex')
-    if not isinstance(recipe, dict) or recipe.get('enabled') is not True:
+    if recipe is not None and (not isinstance(recipe, dict) or recipe.get('enabled') is not True):
         return None
     if role.get('archived') or role.get('binding_state') != 'bound':
         return None
@@ -61,8 +62,13 @@ def host_spec(config, role):
     choice, alias = model.get('choice_id'), model.get('model_alias')
     if not isinstance(choice, str) or not choice or not isinstance(alias, str) or not alias:
         return None
-    if not isinstance(recipe.get('executable'), str) or not Path(recipe['executable']).is_absolute():
+    recipe = recipe or {}
+    configured = recipe.get('executable')
+    if configured is not None and (not isinstance(configured, str) or not Path(configured).is_absolute()):
         raise ValueError('codex_executable_required')
+    executable = codex_executable(configured, discover_first=recipe.get('auto_discover') is True) or configured
+    if executable is None:
+        return None
     profiles = recipe.get('task_profiles') or {}
     if not isinstance(profiles, dict):
         profiles = {}
@@ -79,7 +85,7 @@ def host_spec(config, role):
         '--project-root', config['project_root'], '--state-dir', config['state_dir'],
         '--base-url', config['base_url'], '--operator-key-file', config['operator_key_file'],
         '--role-key-file', str(key), '--expected-choice-id', choice,
-        '--expected-model-alias', alias, '--codex-executable', recipe['executable'], '--task-profile', profile, '--apply']
+        '--expected-model-alias', alias, '--codex-executable', executable, '--task-profile', profile, '--apply']
     return {'member_id': member, 'argv': argv,
         'health_file': str(private / 'manager-health.json'),
         'drain_file': str(private / 'drain.request')}
@@ -250,11 +256,10 @@ def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
     if argv and argv[0] == '--check-version':
-        import shutil
         from bridges.codex_execution_native import check_codex, CodexNativeError
         check_parser = argparse.ArgumentParser(description='Codex CLI capability check')
         check_parser.add_argument('--check-version', action='store_true')
-        check_parser.add_argument('--codex-executable', default=shutil.which('codex.cmd') or shutil.which('codex') or 'codex')
+        check_parser.add_argument('--codex-executable', default=codex_executable() or 'codex')
         check_args = check_parser.parse_args(argv)
         try:
             print(json.dumps(check_codex(check_args.codex_executable), ensure_ascii=False))

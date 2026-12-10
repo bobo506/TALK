@@ -110,7 +110,7 @@ original = shutil.which
 def which(command, *args, **kwargs):
     return None if command in ("codex.exe", "codex", "codex.cmd") else original(command, *args, **kwargs)
 sys.argv = ["portable_bootstrap", "--root", sys.argv[1], "--port", "19437", "--apply"]
-with patch.object(shutil, "which", side_effect=which):
+with patch.object(shutil, "which", side_effect=which), patch("scripts.runner_installations._desktop_codex", return_value=None):
     portable_bootstrap.main()
 '''
         result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", code, str(self.root)],
@@ -120,7 +120,7 @@ with patch.object(shutil, "which", side_effect=which):
         self.assertNotIn("codex", runtime)
 
     def test_relative_codex_is_omitted(self):
-        with patch("shutil.which", return_value="codex.cmd"):
+        with patch("shutil.which", return_value="codex.cmd"), patch("scripts.runner_installations._desktop_codex", return_value=None):
             self.assertNotIn("codex", runner_recipes())
 
     def test_codex_shim_resolves_preferred_binary(self):
@@ -133,7 +133,7 @@ with patch.object(shutil, "which", side_effect=which):
         for executable in (other, preferred):
             executable.parent.mkdir(parents=True, exist_ok=True)
             executable.touch()
-        with patch("shutil.which", return_value=str(shim)):
+        with patch("shutil.which", return_value=str(shim)), patch("scripts.runner_installations._desktop_codex", return_value=None):
             self.assertEqual(runner_recipes()["codex"]["executable"], str(preferred))
             preferred.unlink()
             self.assertEqual(runner_recipes()["codex"]["executable"], str(other))
@@ -147,7 +147,7 @@ from unittest.mock import patch
 from scripts import portable_bootstrap
 shim = sys.argv[2]
 sys.argv = ["portable_bootstrap", "--root", sys.argv[1], "--port", "19437", "--apply"]
-with patch("shutil.which", return_value=shim):
+with patch("shutil.which", return_value=shim), patch("scripts.runner_installations._desktop_codex", return_value=None):
     portable_bootstrap.main()
 '''
         result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", code, str(self.root), str(shim)],
@@ -155,6 +155,25 @@ with patch("shutil.which", return_value=shim):
         self.assertEqual(result.returncode, 0, result.stderr)
         runtime = json.loads((self.root / "config/runtime.json").read_text(encoding="utf-8"))
         self.assertNotIn("codex", runtime)
+
+    def test_codex_desktop_priority_and_explicit_override(self):
+        from scripts.codex_role_setup import executable as setup_executable
+        from scripts.runner_installations import codex_executable
+
+        injected = self.base / "Desktop" / "codex.exe"
+        pinned = self.base / "Pinned" / "codex.exe"
+        for path in (injected, pinned):
+            path.parent.mkdir()
+            path.touch()
+        with patch.dict(os.environ, {"CODEX_APP_RUNTIME_CLI_PATH": str(injected)}), \
+             patch("shutil.which", return_value=str(pinned)):
+            recipe = runner_recipes()["codex"]
+            self.assertTrue(recipe["auto_discover"])
+            self.assertEqual(recipe["executable"], str(injected))
+            self.assertEqual(codex_executable(str(pinned)), str(pinned))
+            self.assertEqual(codex_executable(str(pinned), discover_first=True), str(injected))
+            self.assertEqual(codex_executable(str(self.base / "missing" / "codex.exe")), str(injected))
+            self.assertEqual(setup_executable({}), str(injected))
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("codex.cmd"), "requires Windows npm shim")
     def test_installed_codex_resolves_real_exe(self):

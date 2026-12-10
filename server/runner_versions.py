@@ -10,6 +10,9 @@ import threading
 import time
 from pathlib import Path
 
+from scripts.runner_installations import (codex_executable, dsh_desktop_cli, dsh_on_path,
+                                          workbuddy_launcher, workbuddy_runtime)
+
 # codex 来自 bridges/codex_execution_native.SUPPORTED_VERSIONS；其余为当前验证基线。
 ADAPTED_VERSIONS = {
     "codex": ("0.164.0", "bridges/codex_execution_native.SUPPORTED_VERSIONS"),
@@ -26,23 +29,26 @@ COMMANDS = {
     "antigravity": ("agy.exe", "agy"),
 }
 _VERSION = re.compile(r"(?<![\w.])(\d+(?:\.\d+)+(?:-rc\.\d+)?)(?![\w.+-])")
+_CODEX_VERSION = r"\d+(?:\.\d+)+(?:-(?:alpha|beta|rc)\.\d+(?:\.\d+)*)?"
 _cache = {}
 _lock = threading.Lock()
 
 
 def parse_version(runtime: str, output: str) -> str | None:
     if runtime == "codex":
-        match = re.search(r"\bcodex-cli\s+(\d+(?:\.\d+)+(?:-rc\.\d+)?)(?![\w.+-])", output)
+        match = re.search(rf"\bcodex-cli\s+({_CODEX_VERSION})(?![\w.+-])", output)
     else:
         match = _VERSION.search(output)
     return match.group(1) if match else None
 
 
 def _parts(version):
-    if not isinstance(version, str) or not re.fullmatch(r"\d+(?:\.\d+)+(?:-rc\.\d+)?", version):
+    if not isinstance(version, str) or not re.fullmatch(_CODEX_VERSION, version):
         return None
-    base, _, rc = version.partition("-rc.")
-    return tuple(map(int, base.split("."))), int(rc) if rc else None
+    base, _, suffix = version.partition("-")
+    stage, _, revision = suffix.partition(".")
+    return (tuple(map(int, base.split("."))), ("alpha", "beta", "rc", "").index(stage),
+            tuple(map(int, revision.split("."))) if revision else ())
 
 
 def compare_versions(detected, adapted):
@@ -53,8 +59,8 @@ def compare_versions(detected, adapted):
     av = a[0] + (0,) * (width - len(a[0]))
     bv = b[0] + (0,) * (width - len(b[0]))
     if av == bv:
-        av = (a[1] is None, a[1] or 0)
-        bv = (b[1] is None, b[1] or 0)
+        av = a[1:]
+        bv = b[1:]
     return "match" if av == bv else "newer" if av > bv else "older"
 
 
@@ -64,11 +70,8 @@ def _probe_workbuddy_desktop():
         import ctypes
         from ctypes import wintypes
 
-        localappdata = os.environ.get("LOCALAPPDATA")
-        if not localappdata:
-            return None, "未设置 LOCALAPPDATA，无法检测 WorkBuddy 桌面版本"
-        exe = Path(localappdata) / "Programs/WorkBuddy/WorkBuddy.exe"
-        if not exe.is_file():
+        exe = workbuddy_launcher()
+        if not exe:
             return None, "未找到 WorkBuddy 桌面程序"
         version = ctypes.WinDLL("version", use_last_error=True)
         version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
@@ -100,16 +103,13 @@ def _probe_workbuddy_desktop():
 
 def _probe_workbuddy():
     try:
-        localappdata = os.environ.get("LOCALAPPDATA")
-        if not localappdata:
-            return None, "未设置 LOCALAPPDATA，无法检测 WorkBuddy", "error"
-        exe = Path(localappdata) / "Programs/WorkBuddy/WorkBuddy.exe"
-        asar = exe.parent / "resources/app.asar"
-        entry = asar / "cli/bin/codebuddy"
-        if not exe.is_file():
+        launcher = workbuddy_launcher()
+        if not launcher:
             return None, "未找到 WorkBuddy", "missing"
-        if not asar.is_file():
-            return None, "未找到 WorkBuddy", "error"
+        exe = workbuddy_runtime(launcher)
+        if not exe or not (exe.parent / "resources/app.asar").is_file():
+            return None, "未找到 WorkBuddy 内置 CLI", "error"
+        entry = exe.parent / "resources/app.asar/cli/bin/codebuddy"
         with tempfile.TemporaryDirectory(prefix="talk-wb-version-") as config_dir:
             env = os.environ.copy()
             env.update({
@@ -162,9 +162,14 @@ def _probe(runtime):
     if not commands:
         return None, "无可靠 CLI 探针", "error"
     try:
-        exe = _find_antigravity_exe() if runtime == "antigravity" else next(
-            (path for name in commands if (path := shutil.which(name))), None
-        )
+        if runtime == "codex":
+            exe = codex_executable()
+        elif runtime == "dsh":
+            exe = dsh_desktop_cli() or dsh_on_path(shutil.which)
+        elif runtime == "antigravity":
+            exe = _find_antigravity_exe()
+        else:
+            exe = next((path for name in commands if (path := shutil.which(name))), None)
         if not exe:
             return None, "未找到命令", "missing"
         result = subprocess.run(
