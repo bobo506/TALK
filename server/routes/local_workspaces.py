@@ -24,7 +24,7 @@ from server.auth import get_current_member
 from server.db import begin_immediate_write, get_session
 from server.models import Member, Project, ProjectAgent
 from server.role_provision_requests import enable_host_config, host_config_projection
-from scripts.runner_installations import codex_recipe, workbuddy_recipe
+from scripts.portable_bootstrap import runner_recipes, seed_workspace_runners
 
 router = APIRouter(prefix="/api/local/workspaces", tags=["local-workspaces"])
 _lock = threading.Lock()
@@ -249,9 +249,9 @@ def ensure_workspace(body: WorkspaceEnsure, current: Member = Depends(get_curren
                                       hosts=[], provision_worker=True)
                         config_path.parent.mkdir(parents=True, exist_ok=True)
                         if not config_path.exists():
-                            for runtime, discover in (('codex', codex_recipe), ('workbuddy', workbuddy_recipe)):
-                                if runtime not in config and (recipe := discover()):
-                                    config[runtime] = recipe
+                            for runtime, recipe in runner_recipes().items():
+                                config.setdefault(runtime, recipe)
+                            seed_workspace_runners(work, current.id, config)
                             _create_file(config_path, json.dumps(config, ensure_ascii=False, indent=2), created)
                         else:
                             existing = json.loads(config_path.read_text(encoding="utf-8"))

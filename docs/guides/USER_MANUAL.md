@@ -161,7 +161,9 @@ Antigravity 角色通过官方 `agy` CLI 无头模式（`--output-format stream-
 
 - 本机已安装并登录官方 `agy` CLI（最低支持 `1.5.0`，Windows 默认路径 `%LOCALAPPDATA%\agy\bin\agy.exe` 或加入 `PATH`）。
 - 发起侧 MCP 接入：启动器检测到 Antigravity 时，自动把 `talk` 服务写入 `~/.gemini/config/mcp_config.json`（若已手动配置 Streamable HTTP `url` / `serverUrl`，原样保留不覆盖）；发起终端身份 `agent:antigravity-t` 仅用于发起协作，不会作为项目角色显示。
-- 源码新版初始化的便携实例会自动登记 `runner:antigravity-local`（登记名 `Antigravity CLI`，创建弹窗显示 **Antigravity**）及 3 个基础模型；已有数据库可由管理员执行只读核对或幂等登记（不加 `--apply` 仅做 dry-run）：
+- 新版便携实例初始化时会登记 `runner:antigravity-local`（创建弹窗显示 **Antigravity**）及 3 个基础模型。
+- 在已有 TALK 中首次创建本地工作区时，检测到 `agy` 会自动补齐缺少的启动路径、运行器登记和三个模型选项。手动配置的路径、已禁用的配置和已下架的选项保留。运行器目录由各项目共用，启动配置则按工作区保存。
+- 如果旧工作区只能在“运行器版本”看到 Antigravity，先关闭并重新打开“创建角色”检查选项。已有工作区的启动配置不会被新工作区覆盖。管理员可用以下命令核对和补登记目录，省略 `--apply` 时只探测模型。登记不会修改旧工作区的启动路径。
 
 ```powershell
 python -B -X utf8 -m scripts.antigravity_role_setup --seed-db <talk.db 路径> --apply

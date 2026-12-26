@@ -103,28 +103,75 @@ def runner_recipes():
 
 def seed_runners(session, admin, project_id, workbuddy_enabled=False):
     """Insert canonical CLI runners/models once; preserve existing rows."""
-    import hashlib
     import socket
-    from sqlmodel import select
-    from server.models import RoleProvisionHostConfig, RunnerRegistry, RunnerModelChoice
+    from server.models import RoleProvisionHostConfig
 
-    created = {"runners": 0, "models": 0, "host": 0}
+    host_created = 0
     if session.get(RoleProvisionHostConfig, project_id) is None:
         host_label = (socket.gethostname() or "local")[:64]
         session.add(RoleProvisionHostConfig(project_id=project_id, enabled=1, host_label=host_label,
                                             lease_seconds=900, max_active_leases=2, max_attempts=3,
                                             config_version=1, updated_by=admin.id))
-        created["host"] = 1
+        host_created = 1
+    created = _seed_catalog(session, admin.id, workbuddy_enabled)
+    session.commit()
+    return {**created, "host": host_created}
+
+
+def seed_workspace_runners(session, actor_id, config):
+    """Fill missing local registrations inside the workspace transaction."""
+    import shutil
+    from sqlmodel import select
+    from server.models import RunnerRegistry
+    from scripts.runner_installations import dsh_desktop_cli, dsh_on_path
+
+    registered = {row.runtime for row in session.exec(select(RunnerRegistry))}
+    candidates = set()
+    for runner_id, runtime, _ in (*RUNNER_SEEDS, WORKBUDDY_RUNNER):
+        recipe = config.get("kimi" if runtime == "kimi-code" else runtime)
+        if not recipe or recipe.get("enabled", True) is not True:
+            continue
+        # An alternative registration (even retired) must not get a competing default.
+        if runtime in registered:
+            if runtime != "antigravity":
+                continue
+            existing = session.get(RunnerRegistry, runner_id)
+            if not existing or existing.runtime != runtime or existing.adapter_status == "retired":
+                continue
+        if runtime == "kimi-code" and not shutil.which("kimi"):
+            continue
+        if runtime == "dsh" and not (dsh_desktop_cli() or dsh_on_path(shutil.which)):
+            continue
+        candidates.add(runner_id)
+    return _seed_catalog(session, actor_id, True, candidates)
+
+
+def _seed_catalog(session, actor_id, workbuddy_enabled, selected=None):
+    """Stage registrations and model choices without committing the caller's transaction."""
+    import hashlib
+    from sqlmodel import select
+    from server.models import RunnerRegistry, RunnerModelChoice
+
+    created = {"runners": 0, "models": 0}
     runners = RUNNER_SEEDS + ((WORKBUDDY_RUNNER,) if workbuddy_enabled else ())
     models = tuple((*seed, []) for seed in MODEL_SEEDS) + ANTIGRAVITY_MODELS + (WORKBUDDY_MODELS if workbuddy_enabled else ())
+    eligible = set()
     for runner_id, runtime, display_name in runners:
-        if session.get(RunnerRegistry, runner_id) is None:
+        if selected is not None and runner_id not in selected:
+            continue
+        current = session.get(RunnerRegistry, runner_id)
+        if current is None:
             session.add(RunnerRegistry(runner_id=runner_id, runtime=runtime, display_name=display_name,
                                        adapter_status="unverified", adapter_note=None, capabilities=[],
-                                       control_kind="managed_cli", created_by=admin.id))
+                                       control_kind="managed_cli", created_by=actor_id))
             created["runners"] += 1
-    session.commit()
+        elif current.runtime != runtime or current.adapter_status == "retired":
+            continue
+        eligible.add(runner_id)
+    session.flush()
     for runner_id, model_id, alias, display, provider, connection, capabilities in models:
+        if runner_id not in eligible:
+            continue
         if session.exec(select(RunnerModelChoice).where(
                 RunnerModelChoice.runner_id == runner_id,
                 RunnerModelChoice.model_id == model_id,
@@ -137,9 +184,8 @@ def seed_runners(session, admin, project_id, workbuddy_enabled=False):
         session.add(RunnerModelChoice(choice_id=f"rmc_{digest}", runner_id=runner_id, model_id=model_id,
                                       model_source="builtin", provider_id=provider, connection_ref=connection,
                                       model_alias=alias, model_display_name=display,
-                                      source_kind="declared", capabilities=capabilities, created_by=admin.id))
+                                      source_kind="declared", capabilities=capabilities, created_by=actor_id))
         created["models"] += 1
-    session.commit()
     return created
 
 

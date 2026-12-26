@@ -14,7 +14,8 @@ import server.db as db
 from tests.test_auth_trusted import main
 from server.auth import ensure_local_operator
 from server import local_runtime
-from server.models import Member, Project, ProjectAgent, ProjectRole, RoleProvisionHostConfig
+from server.models import (Member, Project, ProjectAgent, ProjectRole, RoleProvisionHostConfig,
+                           RunnerModelChoice, RunnerRegistry)
 
 
 class LocalWorkspaceTests(unittest.TestCase):
@@ -76,6 +77,88 @@ class LocalWorkspaceTests(unittest.TestCase):
             self.assertEqual(session.exec(select(ProjectRole)).all(), [])
         self.assertFalse((self.home / ".talk/keys").exists())
 
+    def test_fresh_workspace_discovers_five_runners_and_creates_antigravity_role(self):
+        import sys
+        from scripts.talk_runtime import load_config
+        self.template.update(schema="talk-runtime-config-1", version=1, api_argv=[sys.executable, "{control_file}"],
+                             operator_key_file=str(self.home / "operator.key"))
+        for key in ("kimi", "dsh", "codex", "workbuddy"):
+            self.template.pop(key)
+        agy = self.base / "agy.exe"
+        agy.touch()
+        with (patch("scripts.antigravity_role_setup.find_antigravity_executable", return_value=str(agy)),
+              patch("scripts.portable_bootstrap.codex_recipe", return_value={
+                  "enabled": True, "executable": str(self.base / "codex.exe")}),
+              patch("scripts.portable_bootstrap.workbuddy_recipe", return_value={
+                  "executable": str(self.base / "WorkBuddy.exe"), "models_home": str(self.home)}),
+              patch("scripts.runner_installations.dsh_desktop_cli", return_value="dsh.cmd"),
+              patch("shutil.which", return_value="kimi")):
+            result = self.call()
+        self.assertEqual(result.status_code, 200, result.text)
+        project = result.json()["project_id"]
+        config = load_config(self.home / ".talk/runtimes" / project / "runtime.json")
+        self.assertEqual(config["antigravity"]["executable"], str(agy.resolve()))
+        self.assertTrue(all(config.get(k) for k in ("kimi", "dsh", "codex", "workbuddy")))
+        client = TestClient(main.app, client=("127.0.0.1", 50000))
+        runners = client.get("/api/runners").json()
+        self.assertCountEqual([r["runtime"] for r in runners if r["adapter_status"] != "retired"],
+                              ["antigravity", "kimi-code", "codex", "dsh", "workbuddy"])
+        for runner in runners:
+            self.assertEqual(runner["control_kind"], "managed_cli")
+            self.assertTrue(client.get(f"/api/runners/{runner['runner_id']}/model-choices").json())
+        choices = client.get("/api/runners/runner:antigravity-local/model-choices").json()
+        self.assertCountEqual([c["model_id"] for c in choices],
+                              ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"])
+        response = client.post(f"/api/projects/{project}/roles", json={
+            "operation_key": "op-new-agy-001", "role_name": "Gemini",
+            "runner_id": "runner:antigravity-local", "choice_id": choices[0]["choice_id"]})
+        self.assertEqual(response.status_code, 201, response.text)
+
+    def test_antigravity_missing_disabled_and_custom_template(self):
+        with patch("scripts.antigravity_role_setup.detect_executable", return_value=None):
+            result = self.call()
+        path = self.home / ".talk/runtimes" / result.json()["project_id"] / "runtime.json"
+        self.assertNotIn("antigravity", json.loads(path.read_text(encoding="utf-8")))
+        with patch("scripts.antigravity_role_setup.detect_executable", return_value=str(self.base / "agy.exe")):
+            for enabled in (False, True):
+                custom = {"enabled": enabled, "executable": str(self.base / "custom/agy.exe"),
+                          "task_profiles": {"agent:existing": "review"}}
+                self.template["antigravity"] = custom
+                root = self.base / f"custom-{enabled}"
+                root.mkdir()
+                project = self.call(root).json()["project_id"]
+                runtime = self.home / ".talk/runtimes" / project / "runtime.json"
+                self.assertEqual(json.loads(runtime.read_text(encoding="utf-8"))["antigravity"], custom)
+                with Session(self.engine) as session:
+                    self.assertEqual(session.get(RunnerRegistry, "runner:antigravity-local") is not None, enabled)
+
+    def test_workspace_preserves_retired_models_and_runners(self):
+        from datetime import datetime, timezone
+        self.template["antigravity"] = {"enabled": True, "executable": str(self.base / "agy.exe")}
+        self.assertEqual(self.call().status_code, 200)
+        with Session(self.engine) as session:
+            row = session.exec(select(RunnerModelChoice).where(
+                RunnerModelChoice.runner_id == "runner:antigravity-local")).first()
+            row.retired_at = datetime.now(timezone.utc)
+            row.model_display_name = "Custom label"
+            session.commit()
+        other = self.base / "other"
+        other.mkdir()
+        self.assertEqual(self.call(other).status_code, 200)
+        with Session(self.engine) as session:
+            choices = session.exec(select(RunnerModelChoice).where(
+                RunnerModelChoice.runner_id == "runner:antigravity-local")).all()
+            self.assertEqual(len(choices), 3)
+            self.assertEqual([c.model_display_name for c in choices if c.retired_at], ["Custom label"])
+            runner = session.get(RunnerRegistry, "runner:antigravity-local")
+            runner.adapter_status = "retired"
+            session.commit()
+        third = self.base / "third"
+        third.mkdir()
+        self.assertEqual(self.call(third).status_code, 200)
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(RunnerRegistry, "runner:antigravity-local").adapter_status, "retired")
+
     def test_conflicts_and_invalid_roots(self):
         talk = self.root / ".talk"
         talk.mkdir()
@@ -93,6 +176,7 @@ class LocalWorkspaceTests(unittest.TestCase):
             self.assertIn(self.call().status_code, (401, 422))
 
     def test_file_failure_rolls_back_project_and_host(self):
+        self.template["antigravity"] = {"enabled": True, "executable": str(self.base / "agy.exe")}
         (self.root / ".talk").write_text("not a directory", encoding="utf-8")
         response = self.call()
         self.assertEqual(response.status_code, 500)
@@ -100,6 +184,8 @@ class LocalWorkspaceTests(unittest.TestCase):
         with Session(self.engine) as session:
             self.assertEqual(session.exec(select(Project)).all(), [])
             self.assertEqual(session.exec(select(RoleProvisionHostConfig)).all(), [])
+            self.assertEqual(session.exec(select(RunnerRegistry)).all(), [])
+            self.assertEqual(session.exec(select(RunnerModelChoice)).all(), [])
         self.assertEqual(list((self.home / ".talk/runtimes").rglob("runtime.json")), [])
 
     def test_missing_template_and_human_key(self):
