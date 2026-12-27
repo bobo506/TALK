@@ -860,6 +860,32 @@ test('运行中失联显示待核实并继续刷新，心跳恢复后恢复成�
   assert.equal(h.startRequests().length, 0, '恢复不自动启动/重建服务');
 });
 
+test('运行中待核实按错误码区分心跳失联、实例异常与身份不匹配提示，并统一保持启动守卫与轮询', async () => {
+  const cases = [
+    ['instance_heartbeat_expired', '无法确认执行端仍在运行，请先检查服务宿主；确认停止前不能重复启动。'],
+    ['instance_unavailable', '当前执行实例不可用或刚发生异常，运行状态待核实；确认停止前不能重复启动。'],
+    ['instance_identity_mismatch', '当前执行实例与本次启动信息不匹配，运行状态待核实；确认停止前不能重复启动。'],
+  ];
+  for (const [errorCode, expectedHint] of cases) {
+    const row = serviceRow({
+      observed: 'unknown', desired: 'running', readiness_service: 'unknown',
+      error_code: errorCode, can_start: false, can_stop: true, ownership_held: true,
+    });
+    const h = harness({ roster: [{ member_id: 'agent:managed', service: row }] });
+    h.setPollDelay(5);
+    try {
+      await h.enterRoles();
+      assert.equal(h.state('agent:managed'), '运行状态待核实');
+      assert.equal(h.startBtn('agent:managed').disabled, true, `${errorCode} 必须禁用启动`);
+      assert.equal(h.stopBtn('agent:managed').disabled, false, `${errorCode} 必须保留关闭`);
+      assert.equal(h.hint('agent:managed'), expectedHint);
+      assert.ok(await h.waitFor(() => h.servicePolls().length >= 1), `${errorCode} 必须保持持续轮询`);
+    } finally {
+      h.context.stopRoleServicePolling();
+    }
+  }
+});
+
 test('关闭超时显示待核实并保留启动守卫，人工恢复后显示已关闭', async () => {
   const stopping = serviceRow({ observed: 'stopping', desired: 'stopped',
     can_start: false, can_stop: true, ownership_held: true, last_action: 'stop' });

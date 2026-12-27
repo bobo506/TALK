@@ -1,5 +1,22 @@
 # 开发历史 · TALK
 
+## 2026-12-27 · 受管执行端 `status="error"` 永久残留与前端待核实提示区分修复
+
+- **起因**：用户反馈 `memory` 项目下正在正常工作的 `Helium`（Antigravity CLI 受管角色）突然在角色页显示「无法确认执行端仍在运行，请先检查服务宿主；确认停止前不能重复启动。」。只读公开接口与进程核查确认：`Helium` 进程（PID `13576/15872`，实例 `ins_9a2cddf2036d`）完全存活且每 30 秒正常上报心跳，甚至在异常之后还陆续完成了 `#895`、`#901`、`#903`、`#905`、`#906` 等任务；但因 `#895` 第 1 次预检（`preflight attempt 1/3`）曾上报 `status="error"`，而 `bridges/cli_bridge.py` 的任务队列路径（`handle_queued_task` / `run_task_queue_worker`）从未在重试成功、毒任务达限、任务消失或后续健康轮询时将实例恢复回 `idle`（亦未在领取任务期间上报 `busy → idle`），导致 30 秒受管心跳反复广播旧 `status="error"`，触发 `server/role_services.py` 的 `instance_unavailable` 保护投影，并被前端归并成与心跳失联相同的“请先检查服务宿主”提示。同类永久卡死隐患也存在于非查询任务队列异常及受管单条聊天消息失败路径。
+- **核心改动**：
+  - `bridges/cli_bridge.py`：
+    - `handle_queued_task()` 新增可选 `report_status` 回调，在 `claim_task` 成功后对 `execution_session` 与普通 CLI 双路径统一上报 `busy(current_task_id)` 并在 `finally` 恢复 `idle`（`CancelledError` 跳过 `idle` 交由停机报 `offline`；`execution_session` `finally` 同步停止 `heartbeat_task`；`_stop_task_heartbeat()` 对已取消任务保持幂等）。
+    - `run_bridge()` 新增与 `report_query_error` / `recover_query_error` 对称隔离的 `report_worker_error(..., holds_run_lock=...)` / `recover_worker_error()`（按 `worker_error_revision` 归属、`run_lock` 与 `status=="idle"` 守卫，互不抢占覆盖）；`run_task_queue_worker()` 在预检重试成功、毒任务达限终止、失联任务从 `queued` 消失或非查询队列异常后的下一轮健康轮询自动恢复 `idle`，退出 `finally` 清理 `preflight_failures` 解除异常帧引用环。
+    - `handle_incoming_message()` 异常分支不再残留 `current_task_id`；`run_bridge()` 的 `handle_message()` `finally` 在未取消且无 query/worker 归属错误时，对 `report_status("busy")` 瞬时失败引起的残留 `busy` 无条件回退 `idle`，对受管单条聊天消息失败恢复 `idle` 并保留 `last_error` 直至下次成功清空，避免存活受管角色被误判为不可用或阻断人工停止。
+  - `web/workspace.js` 与 `web/index.html`：`roleServiceControl()` 对 `instance_heartbeat_expired`、`instance_unavailable`、`instance_identity_mismatch` 区分提示文案（统一保留「确认停止前不能重复启动」门控、停止入口与持续轮询），更新缓存版本为 `/workspace.js?v=20261227-instance-error-hint`。
+  - `tests/test_queue_poll_status_recovery.py` 与 `tests/workspace_role_services.test.cjs`：新增 8 组状态恢复与归属/锁守卫单测及前端 3 类待核实错误码提示区分测试。
+- **测试与独立复核**：
+  - 后端与 bridge 回归：`.venv` 下 `test_queue_poll_status_recovery` + `test_managed_instance_liveness` + `test_queue_poll_diagnostics_worker` + `test_cli_managed_stop` + `test_codex_task_effort` + `test_cli_bridge` + `test_runtime_diagnostics` **209 tests OK**；`test_role_services` 保活子集 **7 tests OK**；`pytest` 下 `test_antigravity_bridge` + `test_codex_bridge` **44 passed, 8 subtests passed**。
+  - 前端与规范检查：`node --check web/workspace.js` 与 `git diff --check` 通过；7 组前端 Node UI 套件 **182 pass, 0 fail**。
+  - 独立只读对抗复核（`ffba5d91-7e15-4985-9967-747b4e08038e`）：首审指出 1×P1（`handle_incoming_message` 报 `busy` PUT 瞬时失败永久卡死 `busy` 阻断人工停止）+ 3×P2（`report_worker_error` 缺 `run_lock`/归属对称守卫、`execution_session` `finally` 漏停 `heartbeat_task`、单测防抖与边界缺口）+ 若干 Minor → 集中返修后第 2 轮定向复验 **`VERDICT: APPROVED`**（并顺手补齐 1 处测试夹具 `'type': 'text'` 字段）。
+  - 待收取任务对账：`GET /api/tasks?workflow_status=submitted` 核实为 `0` 条。
+- **边界与待人工验收**：未修改 `server/role_services.py` 90 秒心跳与 `status="error"` 的 `unknown` 保护契约，未改动任务状态机、权限或生产 DB/私钥，未主动停启现网 `Helium` 进程。新代码在用户后续对角色「关闭→启动」（加载新版 `cli_bridge`）及强刷新页面（加载 `workspace.js?v=20261227-instance-error-hint`）后生效。
+
 ## 2026-12-27 · Kimi Code / Codex 官方授权进行中自动轮询与详情按钮同步修复
 
 - **起因**：用户完成上一片（`da23258`）实机验收并确认其余全部通过，但反馈在 `memory` 项目对 `k3.2f`（Kimi Code 角色）执行官方授权时，页面一直卡在「正在启动官方授权…」。只读公开接口核查确认后端实际已在 18:13:38 转为 `status: "ready"`（`native_login: "configured"`、`can_start: true`），问题出在 `web/role-creation.js` 的前端轮询与状态同步逻辑：

@@ -3079,7 +3079,7 @@ async def _stop_task_heartbeat(heartbeat_task: asyncio.Task[None] | None) -> Non
     if heartbeat_task.done():
         try:
             await heartbeat_task
-        except TaskLeaseLostError:
+        except (TaskLeaseLostError, asyncio.CancelledError):
             pass
         return
     heartbeat_task.cancel()
@@ -3522,6 +3522,7 @@ async def handle_queued_task(
     preflight_attempt: int = 1,
     execution_context: Mapping[str, Any] | None = None,
     delivery_contract: bool = False,
+    report_status: Any | None = None,
 ) -> bool:
     """Preflight, claim, and execute one task; return False when no action was acquired.
 
@@ -3682,29 +3683,84 @@ async def handle_queued_task(
         lease_seconds=lease_seconds,
         heartbeat_interval=heartbeat_interval,
     )
+
+    async def _mark_task_busy() -> bool:
+        if report_status is None:
+            return False
+        try:
+            await report_status("busy", current_task_id=str(task_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception as report_exc:
+            if diagnostics is not None:
+                _record_secondary_failure(
+                    diagnostics,
+                    report_exc,
+                    stage="task_status_busy",
+                    task_id=task_id,
+                    primary_log_id=first_log_id,
+                    budgets=budgets,
+                )
+        return True
+
+    async def _mark_task_idle() -> None:
+        if report_status is None:
+            return
+        try:
+            await report_status("idle")
+        except asyncio.CancelledError:
+            raise
+        except Exception as report_exc:
+            if diagnostics is not None:
+                _record_secondary_failure(
+                    diagnostics,
+                    report_exc,
+                    stage="task_status_idle",
+                    task_id=task_id,
+                    primary_log_id=first_log_id,
+                    budgets=budgets,
+                )
+
+    reported_busy = False
+    try:
+        reported_busy = await _mark_task_busy()
+    except asyncio.CancelledError:
+        await _stop_task_heartbeat(heartbeat_task)
+        raise
+
     if (
         execution_task
         and execution_context is not None
         and isinstance(claimed.get("execution_session"), dict)
     ):
-        return await _handle_execution_session_claimed(
-            claimed,
-            client=client,
-            member_id=member_id,
-            workdir=workdir,
-            command=execution_context.get("command", command),
-            timeout=timeout,
-            max_reply_chars=max_reply_chars,
-            bridge_label=bridge_label,
-            claim_token=claim_token,
-            heartbeat_task=heartbeat_task,
-            execution_context=execution_context,
-            diagnostics=diagnostics,
-            replay_context=replay_context,
-        )
+        session_cancelled = False
+        try:
+            return await _handle_execution_session_claimed(
+                claimed,
+                client=client,
+                member_id=member_id,
+                workdir=workdir,
+                command=execution_context.get("command", command),
+                timeout=timeout,
+                max_reply_chars=max_reply_chars,
+                bridge_label=bridge_label,
+                claim_token=claim_token,
+                heartbeat_task=heartbeat_task,
+                execution_context=execution_context,
+                diagnostics=diagnostics,
+                replay_context=replay_context,
+            )
+        except asyncio.CancelledError:
+            session_cancelled = True
+            raise
+        finally:
+            await _stop_task_heartbeat(heartbeat_task)
+            if reported_busy and not session_cancelled:
+                await _mark_task_idle()
     gate_verdict_payload: dict[str, Any] | None = None
     prompt = ""
     task_text = ""
+    task_cancelled = False
     try:
         try:
             task_text = str(claimed.get("content") or "")
@@ -4031,6 +4087,9 @@ async def handle_queued_task(
                 },
             )
         return True
+    except asyncio.CancelledError:
+        task_cancelled = True
+        raise
     except TaskLeaseLostError as exc:
         if diagnostics is not None:
             lease_log_id = diagnostics.record_exception(
@@ -4049,6 +4108,8 @@ async def handle_queued_task(
         return False
     finally:
         await _stop_task_heartbeat(heartbeat_task)
+        if reported_busy and not task_cancelled:
+            await _mark_task_idle()
 
 
 async def _fail_task_after_preflight_limit(
@@ -4715,7 +4776,7 @@ async def handle_incoming_message(
             try:
                 await report_status(
                     "error",
-                    current_task_id=task_id,
+                    current_task_id=None,
                     last_error=_with_log_ref(
                         _diag_public_text(
                             diagnostics,
@@ -4804,8 +4865,11 @@ async def run_task_queue_worker(
     diagnostics: Any | None = None,
     report_query_error: Any | None = None,
     recover_query_error: Any | None = None,
+    report_worker_error: Any | None = None,
+    recover_worker_error: Any | None = None,
 ) -> None:
     preflight_failures: dict[int, tuple[int, TaskPreflightError, str | None]] = {}
+    preflight_error_tasks: set[int] = set()
     max_preflight_attempts = resolve_task_preflight_max_attempts(args)
     queue_budgets = _diag_budgets(
         cli_timeout=getattr(args, "timeout", None),
@@ -4821,9 +4885,97 @@ async def run_task_queue_worker(
     poll_cycle: QueuePollCycle | None = None
     current_task_id: int | None = None
     query_status_recovery_pending = False
+    worker_status_recovery_pending = False
     query_transport_failure_streak = 0
     stop_reason = "unexpected_exit"
     queue_start_log_id: str | None = None
+
+    async def _task_report_status(
+        status: str,
+        *,
+        current_task_id: str | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        nonlocal worker_status_recovery_pending
+        if report_status is None:
+            return
+        worker_status_recovery_pending = False
+        await report_status(
+            status,
+            current_task_id=current_task_id,
+            last_error=last_error,
+        )
+
+    async def _report_worker_error(
+        last_error: str,
+        *,
+        task_id: int | None = None,
+        primary_log_id: str | None = None,
+        holds_run_lock: bool = False,
+    ) -> None:
+        nonlocal worker_status_recovery_pending, stop_reason
+        if report_worker_error is None and report_status is None:
+            return
+        worker_status_recovery_pending = True
+        try:
+            if report_worker_error is not None:
+                await report_worker_error(last_error, holds_run_lock=holds_run_lock)
+            else:
+                await report_status("error", last_error=last_error)
+        except asyncio.CancelledError:
+            stop_reason = "cancelled"
+            raise
+        except Exception as report_exc:
+            if diagnostics is None and report_worker_error is None:
+                raise
+            secondary_log_id = _record_secondary_failure(
+                diagnostics,
+                report_exc,
+                stage="queue_worker_status_report",
+                task_id=task_id,
+                primary_log_id=primary_log_id,
+                budgets=queue_budgets,
+            )
+            print(
+                "Task queue status report failed "
+                f"({type(report_exc).__name__}); "
+                f"log_ref={secondary_log_id or primary_log_id or 'unavailable'}",
+                file=sys.stderr,
+            )
+
+    async def _recover_worker_error(*, task_id: int | None = None) -> None:
+        nonlocal worker_status_recovery_pending, stop_reason
+        if not worker_status_recovery_pending or preflight_error_tasks:
+            return
+        if recover_worker_error is None and report_status is None:
+            worker_status_recovery_pending = False
+            return
+        try:
+            if recover_worker_error is not None:
+                recovered = await recover_worker_error()
+            else:
+                await report_status("idle")
+                recovered = True
+        except asyncio.CancelledError:
+            stop_reason = "cancelled"
+            raise
+        except Exception as report_exc:
+            secondary_log_id = _record_secondary_failure(
+                diagnostics,
+                report_exc,
+                stage="queue_worker_status_recovery",
+                task_id=task_id,
+                primary_log_id=None,
+                budgets=queue_budgets,
+            )
+            print(
+                "Task queue worker recovery status report failed "
+                f"({type(report_exc).__name__}); "
+                f"log_ref={secondary_log_id or 'unavailable'}",
+                file=sys.stderr,
+            )
+        else:
+            worker_status_recovery_pending = not recovered
     if diagnostics is not None:
         queue_start_log_id = diagnostics.record_event(
             "queue_started",
@@ -4887,6 +5039,15 @@ async def run_task_queue_worker(
                         )
                     else:
                         query_status_recovery_pending = not recovered
+                queued_ids = {int(item["id"]) for item in queued}
+                pruned_preflight_error = False
+                for stale_task_id in [tid for tid in preflight_failures if tid not in queued_ids]:
+                    preflight_failures.pop(stale_task_id, None)
+                    if stale_task_id in preflight_error_tasks:
+                        preflight_error_tasks.discard(stale_task_id)
+                        pruned_preflight_error = True
+                if pruned_preflight_error and queued and not preflight_error_tasks:
+                    await _recover_worker_error()
                 for task in queued:
                     task_id = int(task["id"])
                     current_task_id = task_id
@@ -4916,96 +5077,98 @@ async def run_task_queue_worker(
                             )
                             if terminal:
                                 preflight_failures.pop(task_id, None)
-                            continue
-                        preflight_attempt = (
-                            failure[0] if failure is not None else 0
-                        ) + 1
-                        try:
-                            # 351-D/351-G：运行器可选钩子（Kimi 写角色配置、Codex 改写本次命令），
-                            # 在本次尝试内执行；钩子抛 TaskPreflightError 时按预检失败处理，
-                            # 不会静默沿用旧值继续执行。
-                            await run_before_task(args, task)
-                            await handle_queued_task(
-                                task,
-                                client=client,
-                                member_id=member_id,
-                                workdir=workdir,
-                                instance_id=instance_id,
-                                command=getattr(args, "task_command", args.command),
-                                timeout=args.timeout,
-                                max_reply_chars=args.max_reply_chars,
-                                runtime=args.runtime,
-                                bridge_label=args.bridge_label,
-                                prompt_transport=args.prompt_transport,
-                                # Deprecated compat: accepted and ignored by handle_queued_task.
-                                decision_tier=getattr(args, "decision_tier", None),
-                                preflight_command=getattr(
-                                    args,
-                                    "task_preflight_command",
-                                    getattr(args, "task_command", args.command),
-                                ),
-                                lease_seconds=getattr(
-                                    args,
-                                    "task_lease_seconds",
-                                    DEFAULT_TASK_LEASE_SECONDS,
-                                ),
-                                heartbeat_interval=getattr(
-                                    args,
-                                    "task_heartbeat_interval",
-                                    DEFAULT_TASK_HEARTBEAT_INTERVAL,
-                                ),
-                                diagnostics=diagnostics,
-                                preflight_attempt=preflight_attempt,
-                                delivery_contract=getattr(args, "delivery_contract", False),
-                                execution_context={
-                                    "project_id": getattr(args, "project_id", None),
-                                    "launch_id": getattr(args, "launch_id", None),
-                                    "store_override": None,
-                                    "native_package_root": _dsh_package_root_from_command(
-                                        getattr(args, "task_command", args.command)
-                                    ),
-                                },
-                            )
-                        except TaskPreflightError as exc:
-                            attempts = (failure[0] if failure is not None else 0) + 1
-                            error_log_id = getattr(exc, "diagnostic_log_id", None)
-                            if diagnostics is not None and not error_log_id:
-                                error_log_id = diagnostics.record_exception(
-                                    exc,
-                                    event="preflight_failed",
-                                    stage="task_preflight",
-                                    task_id=task_id,
-                                    budgets=queue_budgets,
-                                    sensitive_values=(
-                                        *getattr(exc, "diagnostic_sensitive_values", ()),
-                                        str(task.get("content") or ""),
-                                    ),
-                                )
-                                if error_log_id:
-                                    setattr(exc, "diagnostic_log_id", error_log_id)
-                            preflight_failures[task_id] = (attempts, exc, error_log_id)
-                            if attempts >= max_preflight_attempts:
-                                terminal = await _fail_task_after_preflight_limit(
+                                preflight_error_tasks.discard(task_id)
+                        else:
+                            preflight_attempt = (
+                                failure[0] if failure is not None else 0
+                            ) + 1
+                            try:
+                                # 351-D/351-G：运行器可选钩子（Kimi 写角色配置、Codex 改写本次命令），
+                                # 在本次尝试内执行；钩子抛 TaskPreflightError 时按预检失败处理，
+                                # 不会静默沿用旧值继续执行。
+                                await run_before_task(args, task)
+                                await handle_queued_task(
                                     task,
                                     client=client,
+                                    member_id=member_id,
+                                    workdir=workdir,
                                     instance_id=instance_id,
-                                    attempts=attempts,
-                                    error=exc,
+                                    command=getattr(args, "task_command", args.command),
+                                    timeout=args.timeout,
+                                    max_reply_chars=args.max_reply_chars,
+                                    runtime=args.runtime,
+                                    bridge_label=args.bridge_label,
+                                    prompt_transport=args.prompt_transport,
+                                    # Deprecated compat: accepted and ignored by handle_queued_task.
+                                    decision_tier=getattr(args, "decision_tier", None),
+                                    preflight_command=getattr(
+                                        args,
+                                        "task_preflight_command",
+                                        getattr(args, "task_command", args.command),
+                                    ),
                                     lease_seconds=getattr(
                                         args,
                                         "task_lease_seconds",
                                         DEFAULT_TASK_LEASE_SECONDS,
                                     ),
+                                    heartbeat_interval=getattr(
+                                        args,
+                                        "task_heartbeat_interval",
+                                        DEFAULT_TASK_HEARTBEAT_INTERVAL,
+                                    ),
                                     diagnostics=diagnostics,
-                                    primary_log_id=error_log_id,
+                                    preflight_attempt=preflight_attempt,
+                                    delivery_contract=getattr(args, "delivery_contract", False),
+                                    report_status=_task_report_status if report_status is not None else None,
+                                    execution_context={
+                                        "project_id": getattr(args, "project_id", None),
+                                        "launch_id": getattr(args, "launch_id", None),
+                                        "store_override": None,
+                                        "native_package_root": _dsh_package_root_from_command(
+                                            getattr(args, "task_command", args.command)
+                                        ),
+                                    },
                                 )
-                                if terminal:
-                                    preflight_failures.pop(task_id, None)
-                            elif report_status is not None:
-                                try:
-                                    await report_status(
-                                        "error",
-                                        last_error=_with_log_ref(
+                            except TaskPreflightError as exc:
+                                attempts = (failure[0] if failure is not None else 0) + 1
+                                error_log_id = getattr(exc, "diagnostic_log_id", None)
+                                if diagnostics is not None and not error_log_id:
+                                    error_log_id = diagnostics.record_exception(
+                                        exc,
+                                        event="preflight_failed",
+                                        stage="task_preflight",
+                                        task_id=task_id,
+                                        budgets=queue_budgets,
+                                        sensitive_values=(
+                                            *getattr(exc, "diagnostic_sensitive_values", ()),
+                                            str(task.get("content") or ""),
+                                        ),
+                                    )
+                                    if error_log_id:
+                                        setattr(exc, "diagnostic_log_id", error_log_id)
+                                preflight_failures[task_id] = (attempts, exc, error_log_id)
+                                if attempts >= max_preflight_attempts:
+                                    terminal = await _fail_task_after_preflight_limit(
+                                        task,
+                                        client=client,
+                                        instance_id=instance_id,
+                                        attempts=attempts,
+                                        error=exc,
+                                        lease_seconds=getattr(
+                                            args,
+                                            "task_lease_seconds",
+                                            DEFAULT_TASK_LEASE_SECONDS,
+                                        ),
+                                        diagnostics=diagnostics,
+                                        primary_log_id=error_log_id,
+                                    )
+                                    if terminal:
+                                        preflight_failures.pop(task_id, None)
+                                        preflight_error_tasks.discard(task_id)
+                                elif report_worker_error is not None or report_status is not None:
+                                    preflight_error_tasks.add(task_id)
+                                    await _report_worker_error(
+                                        _with_log_ref(
                                             (
                                                 f"task {task_id} preflight attempt "
                                                 f"{attempts}/{max_preflight_attempts} failed: "
@@ -5013,29 +5176,17 @@ async def run_task_queue_worker(
                                             ),
                                             error_log_id,
                                         ),
-                                    )
-                                except asyncio.CancelledError:
-                                    stop_reason = "cancelled"
-                                    raise
-                                except Exception as report_exc:
-                                    if diagnostics is None:
-                                        raise
-                                    secondary_log_id = _record_secondary_failure(
-                                        diagnostics,
-                                        report_exc,
-                                        stage="queue_worker_status_report",
                                         task_id=task_id,
                                         primary_log_id=error_log_id,
-                                        budgets=queue_budgets,
+                                        holds_run_lock=True,
                                     )
-                                    print(
-                                        "Task queue status report failed "
-                                        f"({type(report_exc).__name__}); "
-                                        f"log_ref={secondary_log_id or error_log_id or 'unavailable'}",
-                                        file=sys.stderr,
-                                    )
-                        else:
-                            preflight_failures.pop(task_id, None)
+                            else:
+                                preflight_failures.pop(task_id, None)
+                                preflight_error_tasks.discard(task_id)
+                    if worker_status_recovery_pending and not preflight_error_tasks:
+                        await _recover_worker_error(task_id=task_id)
+                if worker_status_recovery_pending and not preflight_error_tasks:
+                    await _recover_worker_error()
             except asyncio.CancelledError:
                 if poll_cycle is not None:
                     poll_recorder.cancel(poll_cycle)
@@ -5080,6 +5231,12 @@ async def run_task_queue_worker(
                         if not grace:
                             query_status_recovery_pending = True
                             await report_query_error(last_error)
+                    elif not query_failure and (report_worker_error is not None or report_status is not None):
+                        await _report_worker_error(
+                            last_error,
+                            task_id=current_task_id,
+                            primary_log_id=queue_error_log_id,
+                        )
                     elif report_status is not None:
                         await report_status("error", last_error=last_error)
                 except asyncio.CancelledError:
@@ -5107,6 +5264,7 @@ async def run_task_queue_worker(
 
             await asyncio.sleep(getattr(args, "task_poll_interval", DEFAULT_TASK_POLL_INTERVAL))
     finally:
+        preflight_failures.clear()
         if diagnostics is not None:
             reason = diagnostics.stop_reason or stop_reason
             diagnostics.record_event(
@@ -5281,15 +5439,16 @@ async def run_bridge(args: argparse.Namespace) -> None:
     current_managed_payload: dict[str, Any] = {}
     status_revision = 0
     query_error_revision: int | None = None
+    worker_error_revision: int | None = None
 
     async def publish_status_locked(
         status: str,
         *,
         current_task_id: str | None = None,
         last_error: str | None = None,
-        query_owned: bool = False,
+        error_owner: str | None = None,
     ) -> None:
-        nonlocal status_revision, query_error_revision
+        nonlocal status_revision, query_error_revision, worker_error_revision
         payload = build_instance_report_payload(
             runtime=args.runtime,
             status=status,
@@ -5302,7 +5461,8 @@ async def run_bridge(args: argparse.Namespace) -> None:
             process_started_at=managed_started_at,
         )
         status_revision += 1
-        query_error_revision = status_revision if query_owned else None
+        query_error_revision = status_revision if error_owner == "query" else None
+        worker_error_revision = status_revision if error_owner == "worker" else None
         # Keep retry/heartbeat state even when the following request fails.
         current_managed_payload.clear()
         current_managed_payload.update(payload)
@@ -5331,7 +5491,7 @@ async def run_bridge(args: argparse.Namespace) -> None:
                 return
             if current_managed_payload.get("status") != "idle" and not owned:
                 return
-            await publish_status_locked("error", last_error=last_error, query_owned=True)
+            await publish_status_locked("error", last_error=last_error, error_owner="query")
 
     async def recover_query_error() -> bool:
         nonlocal query_error_revision
@@ -5346,8 +5506,34 @@ async def run_bridge(args: argparse.Namespace) -> None:
                 return True
             # Preserve ownership on failure so the next genuine query success
             # retries this PUT; any intervening status report cancels it.
-            await publish_status_locked("idle", query_owned=True)
+            await publish_status_locked("idle", error_owner="query")
             query_error_revision = None
+            return True
+
+    async def report_worker_error(last_error: str, *, holds_run_lock: bool = False) -> None:
+        async with status_lock:
+            owned = worker_error_revision is not None and worker_error_revision == status_revision
+            if (not holds_run_lock and run_lock.locked()) or current_managed_payload.get("current_task_id") is not None:
+                return
+            if current_managed_payload.get("status") != "idle" and not owned:
+                return
+            await publish_status_locked("error", last_error=last_error, error_owner="worker")
+
+    async def recover_worker_error() -> bool:
+        nonlocal worker_error_revision
+        async with status_lock:
+            if worker_error_revision is None or worker_error_revision != status_revision:
+                return True
+            if run_lock.locked():
+                return False
+            if (
+                current_managed_payload.get("current_task_id") is not None
+                or current_managed_payload.get("status") not in ("idle", "error")
+            ):
+                return True
+            # Preserve ownership on failure so the next clean worker cycle retries this PUT.
+            await publish_status_locked("idle", error_owner="worker")
+            worker_error_revision = None
             return True
 
     try:
@@ -5377,22 +5563,61 @@ async def run_bridge(args: argparse.Namespace) -> None:
             return
 
         async with run_lock:
-            await handle_incoming_message(
-                message,
-                client=client,
-                member_id=member_id,
-                workdir=workdir,
-                command=args.command,
-                timeout=args.timeout,
-                max_reply_chars=args.max_reply_chars,
-                runtime=args.runtime,
-                bridge_label=args.bridge_label,
-                prompt_transport=args.prompt_transport,
-                send_ack=args.send_ack,
-                report_status=report_status,
-                decision_tier=args.decision_tier,
-                diagnostics=diagnostics,
-            )
+            async with status_lock:
+                before_revision = status_revision
+            message_cancelled = False
+            try:
+                await handle_incoming_message(
+                    message,
+                    client=client,
+                    member_id=member_id,
+                    workdir=workdir,
+                    command=args.command,
+                    timeout=args.timeout,
+                    max_reply_chars=args.max_reply_chars,
+                    runtime=args.runtime,
+                    bridge_label=args.bridge_label,
+                    prompt_transport=args.prompt_transport,
+                    send_ack=args.send_ack,
+                    report_status=report_status,
+                    decision_tier=args.decision_tier,
+                    diagnostics=diagnostics,
+                )
+            except asyncio.CancelledError:
+                message_cancelled = True
+                raise
+            finally:
+                if not message_cancelled:
+                    try:
+                        async with status_lock:
+                            if (
+                                status_revision != before_revision
+                                and query_error_revision is None
+                                and worker_error_revision is None
+                            ):
+                                cur_status = current_managed_payload.get("status")
+                                if cur_status == "busy":
+                                    await publish_status_locked("idle")
+                                elif (
+                                    managed_launch_id
+                                    and cur_status == "error"
+                                    and current_managed_payload.get("current_task_id") is None
+                                ):
+                                    preserved_error = current_managed_payload.get("last_error")
+                                    await publish_status_locked("idle", last_error=preserved_error)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as report_exc:
+                        if diagnostics is not None:
+                            _record_secondary_failure(
+                                diagnostics,
+                                report_exc,
+                                stage="message_status_recovery",
+                                task_id=None,
+                                message_id=str(message.get("id") or "") or None,
+                                primary_log_id=None,
+                                budgets=bridge_budgets,
+                            )
 
     task_worker: asyncio.Task[None] | None = None
     if not args.disable_task_queue:
@@ -5408,6 +5633,8 @@ async def run_bridge(args: argparse.Namespace) -> None:
                 diagnostics=diagnostics,
                 report_query_error=report_query_error,
                 recover_query_error=recover_query_error,
+                report_worker_error=report_worker_error,
+                recover_worker_error=recover_worker_error,
             )
         )
 

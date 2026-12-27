@@ -5,10 +5,14 @@
 Updated: 2026-12-27 (+08:00)
 Role: Antigravity 会话（用户明确授权直接开发自测 + 独立只读对抗复核子代理）
 
-**当前结论**：**Kimi Code / Codex 官方授权进行中自动轮询与详情按钮同步修复**已完成开发、全套前端单测（181/181 通过）并通过 2 轮独立只读对抗复核 **`APPROVED`**（前一片 `da23258` 多项目按需激活与退服全停已由用户重启实机验收通过）。本次纯前端修复解决 Kimi Code 与跨会话 Codex 授权卡在「正在启动官方授权…」、按钮持续禁用及 `ready` 后陈旧覆盖层锁死启动按钮的问题；未触碰现网服务与后端协议，待用户强刷页面加载新版脚本即可生效。
+**当前结论**：**受管执行端 `status="error"` 永久残留与前端待核实提示区分修复**已完成开发、全套回归验证（bridge/诊断 209 项 + `antigravity`/`codex` 44 项 + `role_services` 保活 7 项 + 前端 UI 182 项全绿）并通过 2 轮独立只读对抗复核 **`APPROVED`**。本次修复根治任务预检重试失败、非查询队列异常与受管单条消息失败将存活执行端永久锁死在 `error` 进而误报“无法确认执行端仍在运行”的问题，并补齐任务执行期 `busy → idle` 与 `instance_unavailable` 提示区分。现网 `Helium` 未主动重启，待用户空闲时对角色「关闭→启动」并强刷页面生效。
 
 ### 1) Current Progress
-- **Kimi Code / Codex 官方授权自动轮询与详情同步（2026-12-27，独立复核 `APPROVED`）**：
+- **受管执行端 `status="error"` 永久残留与前端提示区分（2026-12-27，独立复核 `APPROVED`）**：
+  - `bridges/cli_bridge.py`：任务领取执行双路径（`execution_session` 与普通 CLI）补齐 `busy → idle` 上报与 `heartbeat_task` 清理；新增 `report_worker_error` / `recover_worker_error` 对称归属与 `run_lock` 守卫，覆盖预检重试成功、毒任务达限、任务消失及非查询队列异常后的自动恢复；`handle_incoming_message` 异常不再残留 `current_task_id`，`handle_message` `finally` 对 `busy` PUT 失败无条件回退 `idle`、对受管单条消息失败恢复 `idle` 并保留 `last_error`。
+  - `web/workspace.js` & `web/index.html`：区分 `instance_heartbeat_expired`、`instance_unavailable` 与 `instance_identity_mismatch` 提示文案（保留原有启动门控与轮询），缓存标签更新为 `?v=20261227-instance-error-hint`。
+  - `tests/test_queue_poll_status_recovery.py` & `tests/workspace_role_services.test.cjs`：补齐 8 组状态恢复/归属隔离/锁守卫与前端提示区分测试。
+- **Kimi Code / Codex 官方授权自动轮询与详情同步（2026-12-27，`e8ee2e1`，独立复核 `APPROVED`）**：
   - 修复 `web/role-creation.js` 中 `schedule()` 仅轮询本会话新建 `codex` 导致 Kimi Code / 跨会话 Codex 授权在 `starting` / `awaiting_authorization` / `finalizing` 永不轮询的缺陷；空闲 Kimi `required` 态仍不空转。
   - 修复 `mutateNativeSetup()` 释放 `nativeBusy` 后未重绘角色详情导致的按钮永久禁用，并无条件释放原 `nativeBusy` 集合。
   - 调整 `refresh()` 先读未归档角色的 `native-setup` 再执行单次 `deps.refreshRoster(readyMembers)`；新增 `ready` 态延迟至名册刷新成功后落盘，失败时保留重试面板与准确错误提示；同步在 `roleRequestApp.refreshRoster()` 清理陈旧未授权 `roleServiceUI.overlay/errors`（保留其他已就绪运行中角色并在 `pollBusy` 时触发补刷）。
@@ -40,11 +44,14 @@ Role: Antigravity 会话（用户明确授权直接开发自测 + 独立只读�
 - **已知遗留与保留项**：`scripts/talk_desktop.py` 历史 mojibake（未修）；本地历史分支及仓库根 5 个既有未跟踪目录（`.codex/`、`.kimi-code/`、`.talk/agents/agent_workbuddy/`、`.workbuddy/`、`Microsoft/`）保持不动。
 
 ### 3) Next Plan
-- 用户强刷新本机 TALK 页面（`Ctrl+F5` 或重开窗口加载 `/role-creation.js?v=20261227-native-setup-poll`，无需重启后端服务）：① 验证已就绪的 `k3.2f` 可直接点击「启动」；② 后续新建或重试 Kimi Code / Codex 官方授权时，页面自动从「正在启动官方授权…」推进至官方授权链接、模型准备与自动解锁启动按钮。
+- 用户空闲时对 `memory` 下的 `Helium`（及其他需加载新版 bridge 的运行中角色）执行一次普通「关闭 → 启动」，并按 `Ctrl+F5` 强刷 TALK 页面（加载 `workspace.js?v=20261227-instance-error-hint`）：① `Helium` 立即恢复绿色「启动成功」，且今后单次预检重试/任务执行/单条聊天失败不再把存活执行端锁死在「运行状态待核实」；② 若确实出现实例异常，前端准确提示实例不可用/刚发生异常而非误报宿主失联。
 - 当前 Codex 新建目录提供 GPT‑6.2 Astra、GPT‑6.2 Sol、GPT‑6.1 Terra 和兼容现有角色的 GPT‑6 Astra。既有角色迁移经确认后再推进。
 
 ### 4) Verification
-- **Kimi Code / Codex 官方授权自动轮询与详情同步（2026-12-27）**：
+- **受管执行端 `status="error"` 永久残留与前端提示区分（2026-12-27）**：
+  - **独立只读对抗复核（`ffba5d91-7e15-4985-9967-747b4e08038e`）**：首审 1×P1 + 3×P2 + 5×Minor → 集中返修后第 2 轮定向复验 **`APPROVED`**（并收口 1 处测试夹具字段）。
+  - **自动化测试与检查**：`.venv` 下 bridge/状态恢复/诊断 7 套件 **209 tests OK**、`test_role_services` 保活子集 **7 tests OK**；`pytest` 下 `test_antigravity_bridge` + `test_codex_bridge` **44 passed, 8 subtests passed**；`node --check web/workspace.js` 与 `git diff --check` 通过；前端 Node UI 7 套件 **182 pass, 0 fail**。
+- **Kimi Code / Codex 官方授权自动轮询与详情同步（2026-12-27，`e8ee2e1`）**：
   - **独立只读对抗复核（`d3f161ef-dd44-47fb-8ab1-06ad52ae412b`）**：首审 1×P1 + 3×P2 + 3×Minor → 集中返修并补全对抗测试后第 2 轮定向复验 **`APPROVED`**（独立复跑 4 组角色创建测试 85/85 通过）。
   - **自动化测试与检查**：`node --check web/role-creation.js` 与 `git diff --check` 通过；7 组前端 Node UI 套件（`workspace_role_creation` / `workspace_role_creation_integration` / `workspace_role_catalog` / `workspace_project_switch` / `workspace_role_services` / `workspace_ui` / `conversation_observer_ui`）**181 pass, 0 fail**。
 - **多项目按需激活与退服全停（2026-12-27，`da23258`）**：
@@ -56,7 +63,8 @@ Role: Antigravity 会话（用户明确授权直接开发自测 + 独立只读�
 - **本轮生产核对**：模型目录正常回读，`astra` 与 `terra` 原绑定保持，API、数据库与存储健康。两款 GPT‑6.2 的真实任务验证在隔离环境完成。
 
 ### 5) Changed Files
-- 官方授权自动轮询与详情同步：`web/role-creation.js`、`web/index.html`、`tests/workspace_role_creation.test.cjs`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
+- 受管执行端错误残留与提示区分：`bridges/cli_bridge.py`、`web/workspace.js`、`web/index.html`、`tests/test_queue_poll_status_recovery.py`、`tests/workspace_role_services.test.cjs`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
+- 官方授权自动轮询与详情同步（`e8ee2e1`）：`web/role-creation.js`、`web/index.html`、`tests/workspace_role_creation.test.cjs`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
 - 多项目按需激活与退服全停（`da23258`）：`server/local_runtime.py`、`server/main.py`、`server/routes/local_workspaces.py`、`server/routes/local_shutdown.py`、`server/routes/role_requests.py`、`server/routes/role_deletions.py`、`server/routes/role_services.py`、`scripts/talk_desktop.py`、`scripts/talk_runtime.py`、`web/app.js`、`web/index.html`、`tests/test_local_runtime.py`、`tests/test_local_workspaces.py`、`tests/test_local_shutdown.py`、`tests/test_talk_desktop.py`、`tests/workspace_project_switch.test.cjs`、`tests/conversation_observer_ui.test.cjs`、`docs/guides/USER_MANUAL.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
 - GPT‑6.2 模型目录：`scripts/portable_bootstrap.py`、`scripts/codex_model_catalog.py`、`bridges/codex_execution_native.py`、`tests/test_runner_model_choices.py`、`tests/test_codex_version_support.py`、`docs/guides/USER_MANUAL.md`。
 - 本轮切片 B：`scripts/talk_wait_task.py`、`bridges/talk_task_tools.py`、`tests/test_talk_wait_task.py`、`tests/test_project_controller_mode.py`、`AGENTS.md`、`docs/guides/TERMINAL_MCP.md`、`docs/guides/USER_MANUAL.md`、`README.md`、`docs/spec/DEVELOPMENT_ROADMAP.md`、`docs/PROGRESS_HISTORY.md`、`docs/PROGRESS.md`。
