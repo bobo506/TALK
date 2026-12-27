@@ -284,7 +284,7 @@ class AntigravityRoleSetupTests(unittest.TestCase):
             SQLModel.metadata.create_all(engine)
             with Session(engine) as session:
                 first = setup.seed_antigravity_choices(session, "human:operator")
-                self.assertEqual(first, {"runners": 1, "models": 3})
+                self.assertEqual(first, {"runners": 1, "models": 4})
                 second = setup.seed_antigravity_choices(session, "human:operator")
                 self.assertEqual(second, {"runners": 0, "models": 0})
                 runner = session.get(RunnerRegistry, setup.RUNNER_ID)
@@ -298,7 +298,11 @@ class AntigravityRoleSetupTests(unittest.TestCase):
                         select(RunnerModelChoice).where(RunnerModelChoice.runner_id == setup.RUNNER_ID)
                     ).all()
                 }
-                self.assertEqual(set(choices), {"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"})
+                self.assertEqual(set(choices), {"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"})
+                self.assertEqual(
+                    choices["gemini-helium"].capabilities,
+                    ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort_default:high"],
+                )
                 self.assertEqual(
                     choices["gemini-4-neon"].capabilities,
                     ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort_default:high"],
@@ -313,6 +317,26 @@ class AntigravityRoleSetupTests(unittest.TestCase):
                 )
         finally:
             engine.dispose()
+
+    def test_helium_upgrade_only_adds_observed_model_and_preserves_hydrogen(self):
+        from bridges.antigravity_effort import parse_agy_models_output
+
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        SQLModel.metadata.create_all(engine)
+        old = parse_agy_models_output(SAMPLE_AGY_MODELS)
+        helium = parse_agy_models_output("gemini-helium-high\tGemini Helium (High)")
+        with Session(engine) as session:
+            seed = setup.seed_antigravity_choices
+            self.assertEqual(seed(session, "human:test", catalog=old), {"runners": 1, "models": 3})
+            hydrogen = session.get(RunnerModelChoice, setup.choice_id_for("gemini-4-hydrogen"))
+            hydrogen.model_display_name = "My Hydrogen"
+            session.commit()
+            self.assertEqual(seed(session, "human:test", catalog=helium), {"runners": 0, "models": 1})
+            self.assertEqual(seed(session, "human:test", catalog=old + helium), {"runners": 0, "models": 0})
+            self.assertEqual(hydrogen.model_display_name, "My Hydrogen")
+            choice = session.get(RunnerModelChoice, setup.choice_id_for("gemini-helium"))
+            self.assertEqual(choice.capabilities, ["effort:high", "effort_default:high"])
 
     def test_cli_main_dry_run_and_apply_seed(self):
         db_path = self.root / "cli.db"
@@ -603,6 +627,7 @@ class AntigravityRoleHostTests(unittest.TestCase):
             ("review", None, "gemini-4-neon", "xhigh"),
             ("tools", 123, "gemini-4-carbon", "medium"),
             ("tools", 600, "gemini-4-hydrogen", "low"),
+            ("review", None, "gemini-helium", "xhigh"),
         ]:
             with self.subTest(profile=profile, timeout=timeout, model=model, effort=effort):
                 manager = self.manager(profile=profile)
@@ -1109,6 +1134,14 @@ class AntigravityWiringTests(unittest.TestCase):
                     "gemini-4-neon",
                     "gemini-4-neon",
                     "Gemini 4 Neon",
+                    "google-antigravity",
+                    "native-antigravity-login",
+                    ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort_default:high"],
+                ),
+                (
+                    "gemini-helium",
+                    "gemini-helium",
+                    "Gemini Helium",
                     "google-antigravity",
                     "native-antigravity-login",
                     ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort_default:high"],

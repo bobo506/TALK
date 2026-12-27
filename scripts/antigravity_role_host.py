@@ -237,7 +237,7 @@ class AntigravityRoleHost(rsh.HostManager):
         return binding
 
     def _configuration(self, alias):
-        """解析 ``(base_model, effort)``；严格校验 3 模型及模型专属强度集合。"""
+        """解析 ``(base_model, effort)``，严格校验模型及其支持的强度集合。"""
         binding = self._current_binding(self.project, self.member, alias)
         parsed_model = parse_model_id(binding["model_id"])
         parsed_alias = parse_model_id(binding["model_alias"])

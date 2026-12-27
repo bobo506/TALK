@@ -462,7 +462,8 @@ def test_local_installed_agy_readonly_probe():
     assert all(info["capabilities"].values())
     models = discover_antigravity_models(exe)
     by_id = {m["model_id"]: m for m in models}
-    assert set(by_id) == {"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"}
+    assert set(by_id) == {"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"}
     assert by_id["gemini-4-neon"]["supported_efforts"] == ["low", "medium", "high", "xhigh"]
     assert by_id["gemini-4-carbon"]["supported_efforts"] == ["low", "medium", "high"]
     assert by_id["gemini-4-hydrogen"]["supported_efforts"] == ["low", "medium", "high", "xhigh"]
+    assert by_id["gemini-helium"]["supported_efforts"] == ["low", "medium", "high", "xhigh"]

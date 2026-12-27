@@ -161,8 +161,8 @@ Antigravity 角色通过官方 `agy` CLI 无头模式（`--output-format stream-
 
 - 本机已安装并登录官方 `agy` CLI（最低支持 `1.5.0`，Windows 默认路径 `%LOCALAPPDATA%\agy\bin\agy.exe` 或加入 `PATH`）。
 - 发起侧 MCP 接入：启动器检测到 Antigravity 时，自动把 `talk` 服务写入 `~/.gemini/config/mcp_config.json`（若已手动配置 Streamable HTTP `url` / `serverUrl`，原样保留不覆盖）；发起终端身份 `agent:antigravity-t` 仅用于发起协作，不会作为项目角色显示。
-- 新版便携实例初始化时会登记 `runner:antigravity-local`（创建弹窗显示 **Antigravity**）及 3 个基础模型。
-- 在已有 TALK 中首次创建本地工作区时，检测到 `agy` 会自动补齐缺少的启动路径、运行器登记和三个模型选项。手动配置的路径、已禁用的配置和已下架的选项保留。运行器目录由各项目共用，启动配置则按工作区保存。
+- 新版便携实例初始化时会登记 `runner:antigravity-local`（创建弹窗显示 **Antigravity**）及 4 个基础模型。
+- 在已有 TALK 中首次创建本地工作区时，检测到 `agy` 会自动补齐缺少的启动路径、运行器登记和四个模型选项。手动配置的路径、已禁用的配置和已下架的选项保留。运行器目录由各项目共用，启动配置则按工作区保存。
 - 如果旧工作区只能在“运行器版本”看到 Antigravity，先关闭并重新打开“创建角色”检查选项。已有工作区的启动配置不会被新工作区覆盖。管理员可用以下命令核对和补登记目录，省略 `--apply` 时只探测模型。登记不会修改旧工作区的启动路径。
 
 ```powershell
@@ -171,17 +171,18 @@ python -B -X utf8 -m scripts.antigravity_role_setup --seed-db <talk.db 路径> -
 
 #### 2. 支持的模型与思考强度
 
-创建角色时在运行器选择 **Antigravity**，模型下拉提供 3 个基础模型（均默认 `high`，角色详情可随时调整思考强度，修改作用于下一次任务、无需重启角色服务）：
+创建角色时在运行器选择 **Antigravity**，模型下拉提供 4 个基础模型（均默认 `high`，角色详情可随时调整思考强度，修改作用于下一次任务、无需重启角色服务）：
 
 - **Gemini 4 Neon**（`gemini-4-neon`）：支持 `low / medium / high / xhigh`（4 档）
 - **Gemini 4 Carbon**（`gemini-4-carbon`）：仅支持 `low / medium / high`（3 档，服务端与宿主均拒绝 `xhigh`）
 - **Gemini 4 Hydrogen**（`gemini-4-hydrogen`）：支持 `low / medium / high / xhigh`（4 档）
+- **Gemini Helium**（`gemini-helium`）：支持 `low / medium / high / xhigh`（4 档）。已有 Hydrogen 角色继续使用原模型。
 
 #### 3. 隔离与已知边界
 
 - 每个 Antigravity 角色使用各自的 Key 与身份档，并运行在各自隔离的 `native-home` 与 `ANTIGRAVITY_HOME` 目录（保存各自磁盘会话证明），不读取也不复制用户原生凭据文件；若本机设置了系统代理（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`），宿主会透传并在 `NO_PROXY` 中自动保留 `127.0.0.1,localhost,::1`，确保本地 TALK API 直连。
 - 主动调度模式已在 **DSH 桌面端**、**Antigravity 桌面应用**与 **Codex 桌面 App** 验证通过（后台 0-token 轮询并自动唤醒取件/澄清）；Antigravity CLI（`agy` 命令行）与 Codex CLI 纯命令行暂未单独验证，仍按被动模式处理。
-- 当前实机验收已在隔离便携实例通过（`agy 1.5.17`，覆盖 3 模型创建、Carbon 3 档 / Neon 4 档切换、Hydrogen Low 真实任务交付与收取、服务启停及角色删除）；既有生产库接入仍需按需加载新版并运行登记命令。
+- 原有三个模型已在隔离便携实例通过实机验收（`agy 1.5.17`，覆盖 3 模型创建、Carbon 3 档 / Neon 4 档切换、Hydrogen Low 真实任务交付与收取、服务启停及角色删除）；既有生产库接入仍需按需加载新版并运行登记命令。
 
 ### 删除角色
 
@@ -406,7 +407,7 @@ Agent 提交结果后，任务会进入“结果待收取”。
 - 停止：点页面右上角（"本机操作员"旁）「退出服务」——有任务在跑会提示等待，无任务时停止服务、角色进程与浏览器托盘；或运行 `stop.bat`；`status.bat` 查看状态。
 - **关闭窗口不会停止服务**；需要停止请用上面两种方式。
 - 备份/换机：复制整个 `data/`（`talk.db` 是数据，`keys/` 是凭据，`storage/` 是上传文件）。
-- 首次启动会自动登记 Codex、Kimi Code、DSH 及默认模型（当前仓库源码构建的新版便携实例同时登记 Antigravity CLI 与 Neon/Carbon/Hydrogen 3 模型，已发布的 `v0.1.0` 包不含 Antigravity）；本机安装 WorkBuddy 时额外登记其 runner 与桌面模型；角色启动仍需对应原生登录与本机 CLI。
+- 首次启动会自动登记 Codex、Kimi Code、DSH 及默认模型（当前仓库源码构建的新版便携实例同时登记 Antigravity CLI 与 Neon/Carbon/Hydrogen/Helium 4 模型，已发布的 `v0.1.0` 包不含 Antigravity）；本机安装 WorkBuddy 时额外登记其 runner 与桌面模型；角色启动仍需对应原生登录与本机 CLI。
 - 不写注册表、不装 Windows 服务；删除文件夹即卸载（Key 目录可另行删除）。
 - 当前限制：未验证另一台干净 Windows 的首次启动与升级迁移；macOS 仅做路径检测；默认只监听本机，开放局域网需改 `config/config.toml` 的 `host`/`public_url`/`trusted_networks`。
 - 详细说明见[便携版说明](PORTABLE_PACKAGE.md)与[便携包交接](PORTABLE_HANDOVER.md)。

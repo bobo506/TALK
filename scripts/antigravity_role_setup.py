@@ -284,7 +284,7 @@ def probe_catalog(
     timeout: float = 20.0,
     use_cache: bool = False,
 ) -> dict[str, Any]:
-    """只读探测 ``agy`` 版本、无头能力与本机真实可用的 3 个目标模型目录。"""
+    """只读探测 ``agy`` 版本、无头能力与本机真实可用的目标模型目录。"""
     validated_exe = validate_executable_path(exe, must_exist=True)
     try:
         probe = check_antigravity(validated_exe, cwd=cwd, env=env, use_cache=use_cache)
@@ -330,7 +330,7 @@ def seed_antigravity_choices(
     *,
     catalog: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, int]:
-    """幂等登记 Antigravity CLI 运行器与 3 个目标基础模型；保留既有登记记录。"""
+    """幂等登记 Antigravity CLI 运行器与受支持的基础模型；保留既有登记记录。"""
     from sqlmodel import select
     from server.models import RunnerModelChoice, RunnerRegistry
 
@@ -422,7 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--seed-db",
         default=None,
-        help="Optional SQLite DB path to seed runner:antigravity-local and the 3 models (dry-run unless --apply)",
+        help="Optional SQLite DB path to seed runner:antigravity-local and supported models (dry-run unless --apply)",
     )
     parser.add_argument("--actor-id", default="human:operator", help="Creator member_id when seeding")
     parser.add_argument("--apply", action="store_true", help="Apply DB seeding changes")

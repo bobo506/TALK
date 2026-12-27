@@ -59,6 +59,19 @@ def test_parser_uses_valid_argv_prompt_transport_and_none_default_model():
     assert args.antigravity_model is None
 
 
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_helium_command_and_effort_switch_match_cli_catalog(effort):
+    command = ab.build_antigravity_command("agy", model="gemini-helium", effort=effort)
+    tokens = cli_bridge.parse_command(command)
+    assert tokens[tokens.index("--model") + 1] == f"gemini-helium-{effort}"
+    assert tokens[tokens.index("--effort") + 1] == effort
+    default = ab.build_antigravity_command("agy", model="gemini-helium")
+    assert "--model gemini-helium-high" in default
+    changed, mode = ab.apply_effort(default, effort)
+    assert mode == "model_and_flag"
+    assert cli_bridge.parse_command(changed) == tokens
+
+
 def test_build_antigravity_command_profiles():
     review_cmd = ab.build_antigravity_command("agy", model="gemini-4-neon", effort="xhigh", profile="review")
     review_tokens = cli_bridge.parse_command(review_cmd)

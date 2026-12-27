@@ -108,11 +108,22 @@ class LocalWorkspaceTests(unittest.TestCase):
             self.assertTrue(client.get(f"/api/runners/{runner['runner_id']}/model-choices").json())
         choices = client.get("/api/runners/runner:antigravity-local/model-choices").json()
         self.assertCountEqual([c["model_id"] for c in choices],
-                              ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"])
+                              ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"])
+        helium = next(c for c in choices if c["model_id"] == "gemini-helium")
         response = client.post(f"/api/projects/{project}/roles", json={
             "operation_key": "op-new-agy-001", "role_name": "Gemini",
-            "runner_id": "runner:antigravity-local", "choice_id": choices[0]["choice_id"]})
+            "runner_id": "runner:antigravity-local", "choice_id": helium["choice_id"]})
         self.assertEqual(response.status_code, 201, response.text)
+        member = response.json()["role"]["member_id"]
+        binding = client.get(f"/api/projects/{project}/agents/{member}/binding").json()["binding"]
+        self.assertEqual(binding["model_id"], "gemini-helium")
+        self.assertEqual(binding["effective_effort"], "high")
+        self.assertEqual(binding["effort_options"], ["low", "medium", "high", "xhigh"])
+        for effort in ("low", "medium", "high", "xhigh"):
+            changed = client.put(f"/api/projects/{project}/roles/{member}/binding/effort",
+                                 json={"effort": effort})
+            self.assertEqual(changed.status_code, 200, changed.text)
+            self.assertEqual(changed.json()["binding"]["effective_effort"], effort)
 
     def test_antigravity_missing_disabled_and_custom_template(self):
         with patch("scripts.antigravity_role_setup.detect_executable", return_value=None):
@@ -148,7 +159,7 @@ class LocalWorkspaceTests(unittest.TestCase):
         with Session(self.engine) as session:
             choices = session.exec(select(RunnerModelChoice).where(
                 RunnerModelChoice.runner_id == "runner:antigravity-local")).all()
-            self.assertEqual(len(choices), 3)
+            self.assertEqual(len(choices), 4)
             self.assertEqual([c.model_display_name for c in choices if c.retired_at], ["Custom label"])
             runner = session.get(RunnerRegistry, "runner:antigravity-local")
             runner.adapter_status = "retired"

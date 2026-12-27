@@ -40,17 +40,6 @@ MODEL_SEEDS = tuple(
     ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "k3.1-pro", "kimi-code/k3.1-pro", "K3.1 Pro", "managed:kimi-code", "native-kimi-code-managed-login"),
     ("runner:dsh-deepseek-local", "deepseek-flash", "deepseek-flash", "DeepSeek Flash · max", "deepseek-official", "native-dsh-user-env"),
 )
-ANTIGRAVITY_MODELS = (
-    ("runner:antigravity-local", "gemini-4-neon", "gemini-4-neon", "Gemini 4 Neon",
-     "google-antigravity", "native-antigravity-login",
-     ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort_default:high"]),
-    ("runner:antigravity-local", "gemini-4-carbon", "gemini-4-carbon", "Gemini 4 Carbon",
-     "google-antigravity", "native-antigravity-login",
-     ["effort:low", "effort:medium", "effort:high", "effort_default:high"]),
-    ("runner:antigravity-local", "gemini-4-hydrogen", "gemini-4-hydrogen", "Gemini 4 Hydrogen",
-     "google-antigravity", "native-antigravity-login",
-     ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort_default:high"]),
-)
 WORKBUDDY_RUNNER = ("runner:workbuddy-embedded-cli", "workbuddy", "WorkBuddy 内置CLI")
 WORKBUDDY_MODELS = tuple(
     (WORKBUDDY_RUNNER[0], model, "workbuddy-cdp:" + model, display,
@@ -151,10 +140,14 @@ def _seed_catalog(session, actor_id, workbuddy_enabled, selected=None):
     import hashlib
     from sqlmodel import select
     from server.models import RunnerRegistry, RunnerModelChoice
+    from scripts.antigravity_role_setup import MODEL_CHOICES, RUNNER_ID
 
     created = {"runners": 0, "models": 0}
     runners = RUNNER_SEEDS + ((WORKBUDDY_RUNNER,) if workbuddy_enabled else ())
-    models = tuple((*seed, []) for seed in MODEL_SEEDS) + ANTIGRAVITY_MODELS + (WORKBUDDY_MODELS if workbuddy_enabled else ())
+    models = tuple((*seed, []) for seed in MODEL_SEEDS)
+    models += tuple((RUNNER_ID, *choice) for choice in MODEL_CHOICES)
+    if workbuddy_enabled:
+        models += WORKBUDDY_MODELS
     eligible = set()
     for runner_id, runtime, display_name in runners:
         if selected is not None and runner_id not in selected:

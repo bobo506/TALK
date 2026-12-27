@@ -1,13 +1,14 @@
 """Antigravity CLI (``agy``) 模型目录与思考强度解析（纯函数）。
 
-基于本机 ``agy 1.5.16`` 实测的 ``agy models`` 输出：
+基于本机 ``agy 1.6.4`` 实测的 ``agy models`` 输出：
 - Gemini 4 Neon (``gemini-4-neon``)：支持 ``low / medium / high / xhigh``
 - Gemini 4 Carbon (``gemini-4-carbon``)：支持 ``low / medium / high``（无 ``xhigh``）
 - Gemini 4 Hydrogen (``gemini-4-hydrogen``)：支持 ``low / medium / high / xhigh``
+- Gemini Helium (``gemini-helium``)：支持 ``low / medium / high / xhigh``
 
 ``agy`` CLI 中每个模型+强度对应精确的模型 ID（如 ``gemini-4-neon-xhigh``、
 ``gemini-4-carbon-high``）。本模块负责：
-1. 解析 ``agy models`` 输出，聚合出上述 3 个基础模型及各自真实支持的思考强度；
+1. 解析 ``agy models`` 输出，聚合出上述基础模型及各自真实支持的思考强度；
 2. 按公开绑定事实决定下一次执行的目标强度（用户覆盖 > 模型默认 > 兜底配置），
    严格校验模型专属档位集合（绝不给 Carbon 放行 ``xhigh``）；
 3. 将目标强度与精确模型 ID 写回已构建的 ``agy`` 执行命令，无需重启角色服务。
@@ -26,7 +27,7 @@ EFFORT_SOURCE_USER = "user"
 EFFORT_SOURCE_MODEL = "model"
 EFFORT_SOURCE_CONFIG = "config"
 
-# 本切片显式适配的 3 个 Antigravity 基础模型及其已验证强度能力。
+# 显式适配的 Antigravity 基础模型及其已验证强度能力。
 SUPPORTED_BASE_MODELS: dict[str, dict[str, Any]] = {
     "gemini-4-neon": {
         "display_name": "Gemini 4 Neon",
@@ -43,14 +44,15 @@ SUPPORTED_BASE_MODELS: dict[str, dict[str, Any]] = {
         "supported_efforts": ("low", "medium", "high", "xhigh"),
         "default_effort": "high",
     },
+    "gemini-helium": {
+        "display_name": "Gemini Helium",
+        "supported_efforts": EFFORT_ORDER,
+        "default_effort": "high",
+    },
 }
 
-# 按顺序稳定输出 3 个目标模型。
-SUPPORTED_MODEL_ORDER: tuple[str, ...] = (
-    "gemini-4-neon",
-    "gemini-4-carbon",
-    "gemini-4-hydrogen",
-)
+# 使用声明顺序，便携初始化和本机目录探测共用同一份清单。
+SUPPORTED_MODEL_ORDER: tuple[str, ...] = tuple(SUPPORTED_BASE_MODELS)
 
 
 class AntigravityEffortUnavailable(ValueError):
@@ -87,7 +89,7 @@ def _match_base_prefix(raw: Any) -> tuple[str, str | None] | None:
 def parse_model_id(raw: Any) -> tuple[str, str | None] | None:
     """将基础模型 ID 或带强度后缀的 CLI 模型 ID 解析为 ``(base_model, effort_or_none)``。
 
-    只识别 3 个受支持目标模型；对非法组合（如 ``gemini-4-carbon-xhigh``）返回 ``None``。
+    只识别受支持的基础模型；对非法组合（如 ``gemini-4-carbon-xhigh``）返回 ``None``。
     """
     matched = _match_base_prefix(raw)
     if matched is None:
@@ -134,7 +136,7 @@ def cli_model_id(model_id: str, effort: str | None = None) -> str:
 
 
 def parse_agy_models_output(output: str) -> list[dict[str, Any]]:
-    """解析 ``agy models`` 输出，只聚合本机真实列出的 3 个目标模型及其实测强度集合。
+    """解析 ``agy models`` 输出，只聚合本机真实列出的受支持模型及其实测强度集合。
 
     忽略非制表符行（例如 ``Fetching available models...`` 进度提示）；绝不编造
     输出中未出现的强度档位。

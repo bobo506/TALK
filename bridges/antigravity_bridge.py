@@ -2,8 +2,8 @@
 """Antigravity CLI (``agy``) bridge for TALK.
 
 复用通用 ``cli_bridge`` 任务队列、心跳与结构化交付机制，提供：
-- 3 个目标模型（Neon / Carbon / Hydrogen）与思考强度命令构建；
-- 每次任务前按公开绑定动态刷新强度（Carbon 仅 3 档，Neon/Hydrogen 4 档），
+- 受支持模型（Neon / Carbon / Hydrogen / Helium）与思考强度命令构建；
+- 每次任务前按公开绑定动态刷新强度（Carbon 仅 3 档，Neon/Hydrogen/Helium 4 档），
   修改强度后下一次任务即刻生效，无需重启角色服务；
 - 权限档区分（``tools`` 全工具施工档 / ``review`` 沙箱只读复核档）。
 """
@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from bridges import cli_bridge
 from bridges.antigravity_effort import (
     AntigravityEffortUnavailable,
+    SUPPORTED_MODEL_ORDER,
     apply_effort,
     cli_model_id,
     default_effort_for_model,
@@ -252,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--antigravity-model",
         default=None,
-        help="Base or full Antigravity model ID (gemini-4-neon / gemini-4-carbon / gemini-4-hydrogen)",
+        help=f"Base or full Antigravity model ID ({' / '.join(SUPPORTED_MODEL_ORDER)})",
     )
     parser.add_argument(
         "--antigravity-effort",

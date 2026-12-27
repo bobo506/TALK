@@ -51,7 +51,7 @@ def test_cli_model_id_synthesis():
     assert exc.value.reason == "antigravity_model_unsupported"
 
 
-def test_parse_agy_models_output_filters_to_three_target_models():
+def test_older_catalog_keeps_three_models_without_fabricating_helium():
     catalog = ae.parse_agy_models_output(REAL_AGY_MODELS_SAMPLE)
     assert [item["model_id"] for item in catalog] == [
         "gemini-4-neon",
@@ -64,6 +64,30 @@ def test_parse_agy_models_output_filters_to_three_target_models():
     assert by_id["gemini-4-hydrogen"]["supported_efforts"] == ["low", "medium", "high", "xhigh"]
     assert by_id["gemini-4-carbon"]["default_effort"] == "high"
     assert by_id["gemini-4-neon"]["cli_model_ids"]["xhigh"] == "gemini-4-neon-xhigh"
+
+
+def test_helium_uses_exact_cli_name_and_coexists_with_hydrogen():
+    output = REAL_AGY_MODELS_SAMPLE + """\
+gemini-helium-high\tGemini Helium (High)
+gemini-helium-xhigh\tGemini Helium (XHigh)
+gemini-helium-medium\tGemini Helium (Medium)
+gemini-helium-low\tGemini Helium (Low)
+"""
+    catalog = ae.parse_agy_models_output(output)
+    assert [item["model_id"] for item in catalog] == [
+        "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium",
+    ]
+    helium = catalog[-1]
+    assert helium["display_name"] == "Gemini Helium"
+    assert helium["default_effort"] == "high"
+    assert ae.cli_model_id("gemini-helium") == "gemini-helium-high"
+    assert helium["supported_efforts"] == ["low", "medium", "high", "xhigh"]
+    for effort in helium["supported_efforts"]:
+        token = helium["cli_model_ids"][effort]
+        assert ae.parse_model_id(token) == ("gemini-helium", effort)
+        assert ae.cli_model_id("gemini-helium", effort) == token
+    for unsupported in ("gemini-4-helium", "gemini-helium-max", "gemini-helium-cyber-high"):
+        assert ae.parse_model_id(unsupported) is None
 
 
 def test_parse_agy_models_output_does_not_fabricate_missing_efforts():

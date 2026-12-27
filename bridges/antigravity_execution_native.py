@@ -272,7 +272,7 @@ def discover_antigravity_models(
     env: Mapping[str, str] | None = None,
     timeout: float = 15.0,
 ) -> list[dict[str, Any]]:
-    """只读执行 ``agy models`` 并返回过滤后的 3 个目标模型及其实测强度列表。"""
+    """只读执行 ``agy models`` 并返回过滤后的目标模型及其实测强度列表。"""
     kwargs: dict[str, Any] = {
         "cwd": cwd,
         "env": dict(env) if env is not None else None,
