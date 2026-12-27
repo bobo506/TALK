@@ -311,6 +311,284 @@ test('页面授权开始/取消只提交当前revision，失败保留重试且�
   assert.equal(h.requests.filter(r=>r.method==='POST').length,2);assert.equal(h.requests.some(r=>r.path.includes('/service/')),false);
 });
 
+test('Kimi Code 点击开始官方授权返回 starting 后自动轮询至 ready，防双击且单次按序刷新名册',async()=>{
+  let setup={member_id:'agent:k32f',choice_id:'c',status:'required',revision:1,can_start:true,can_cancel:false,requires_user_action:true};
+  const startPost=deferred(), events=[];
+  const h=harness({handler:c=>{
+    if(c.path.endsWith('/native-setup')) {
+      events.push(`native-setup:${setup.status}`);
+      return response(setup);
+    }
+    if(c.method==='POST'&&c.path.endsWith('/native-setup/start')) {
+      setup={...setup,status:'starting',revision:2,can_start:false,can_cancel:true};
+      return startPost.promise;
+    }
+  }});
+  let detailRenders=0, lastDetailDisabled=null, rosterRefreshes=0, lastReadyMembers=null;
+  h.deps.refreshRoster=async(readyMembers=[])=>{
+    rosterRefreshes+=1;
+    lastReadyMembers=readyMembers;
+    events.push(`refreshRoster:${readyMembers.join(',')}`);
+  };
+  h.deps.renderDetails=()=>{
+    detailRenders+=1;
+    const p=h.ui.rolePanel({member_id:'agent:k32f'});
+    const btn=p?.querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='刷新授权状态');
+    lastDetailDisabled=btn?btn.disabled:null;
+  };
+  h.backend.roles=[{member_id:'agent:k32f',role_name:'k3.2f',runner:{runtime:'kimi-code'},model:{model_display_name:'K3.2 Flash'},service:{observed:'not_started'}}];
+  h.backend.rows=[{request_key:'role-k32f-00000001',kind:'create',status:'provisioned',revision:3,credential_version:1,member_id:'agent:k32f'}];
+  await h.ready();
+  // 未点击开始前（required），Kimi 角色不空转轮询。
+  assert.equal(h.timers.size,0);
+  const rendersBefore=detailRenders;
+  const startBtn=h.ui.rolePanel({member_id:'agent:k32f'}).querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='开始官方授权');
+  const pendingClick=startBtn.fire('click');
+  // POST 在途期间详情按钮禁用，且快速双击不会发出第二个 POST。
+  assert.equal(lastDetailDisabled,true,'POST 在途期间详情按钮应保持禁用');
+  await startBtn.fire('click');
+  assert.equal(h.requests.filter(r=>r.method==='POST').length,1,'快速双击不得重复发起官方授权');
+  startPost.resolve(response(setup));
+  await pendingClick;
+  // POST 返回 starting 后：详情已重绘、按钮解除禁用、且自动开启轮询。
+  assert.ok(detailRenders>rendersBefore+1);
+  assert.equal(lastDetailDisabled,false,'释放 nativeBusy 后详情页按钮不得保持禁用');
+  assert.equal(h.timers.size,1,'Kimi starting 状态必须自动轮询');
+  assert.match(h.texts(h.ui.rolePanel({member_id:'agent:k32f'})),/正在启动官方授权/);
+  // 轮询推进：starting -> awaiting_authorization -> finalizing -> ready。
+  setup={...setup,status:'awaiting_authorization',revision:3,authorization_url:'https://kimi.example/oauth',can_cancel:true};
+  const [t1]=h.timers.values();h.timers.clear();t1();await tick();await tick();
+  assert.equal(h.timers.size,1);
+  assert.equal(h.ui.rolePanel({member_id:'agent:k32f'}).querySelectorAll().find(n=>n.tagName==='A')?.href,'https://kimi.example/oauth');
+  setup={...setup,status:'finalizing',revision:4,authorization_url:null,can_cancel:false};
+  const [t2]=h.timers.values();h.timers.clear();t2();await tick();await tick();
+  assert.equal(h.timers.size,1);
+  assert.match(h.texts(h.ui.rolePanel({member_id:'agent:k32f'})),/正在角色独立环境准备所选模型/);
+  const rosterBeforeReady=rosterRefreshes;
+  events.length=0;
+  setup={...setup,status:'ready',revision:5,can_start:false,can_cancel:false,requires_user_action:false};
+  const [t3]=h.timers.values();h.timers.clear();t3();await tick();await tick();
+  assert.equal(h.timers.size,0,'到达 ready 后停止轮询');
+  assert.equal(rosterRefreshes,rosterBeforeReady+1,'状态翻为 ready 时只发起单次名册刷新');
+  assert.deepEqual(events,['native-setup:ready','refreshRoster:agent:k32f'],'必须先读到 ready 再刷新名册');
+  assert.deepEqual(lastReadyMembers,['agent:k32f']);
+  assert.equal(h.ui.rolePanel({member_id:'agent:k32f'}).querySelectorAll().some(n=>n.className.includes('role-native-setup')),false);
+});
+
+test('跨会话刷新页面时进行中授权自动轮询，并在终态/归档/离页后停止，首加载 ready 先读授权再刷名册',async()=>{
+  for (const runtime of ['kimi-code','codex']) {
+    for (const initialStatus of ['starting','awaiting_authorization','finalizing']) {
+      let setup={member_id:`agent:${runtime}`,choice_id:'c',status:initialStatus,revision:2,can_start:false,can_cancel:true};
+      const h=harness({handler:c=>c.path.endsWith('/native-setup')?response(setup):undefined});
+      h.backend.roles=[{member_id:`agent:${runtime}`,role_name:runtime,runner:{runtime},service:{observed:'not_started'}}];
+      h.backend.rows=[{request_key:`role-${runtime}-old`,kind:'create',status:'provisioned',revision:3,credential_version:1,member_id:`agent:${runtime}`}];
+      await h.ready();
+      assert.equal(h.ui.state.recentKeys.length,0);
+      assert.equal(h.timers.size,1,`${runtime} 跨会话 ${initialStatus} 必须自动轮询`);
+      h.ctx.active=false;h.ui.sync();
+      assert.equal(h.timers.size,0,'离页后必须停止轮询');
+    }
+  }
+  // 终止边界：failed / not_required / archived 均停止轮询。
+  let setup={member_id:'agent:kstop',choice_id:'c',status:'starting',revision:2,can_start:false,can_cancel:true};
+  const h=harness({handler:c=>c.path.endsWith('/native-setup')?response(setup):undefined});
+  h.backend.roles=[{member_id:'agent:kstop',role_name:'K',runner:{runtime:'kimi-code'},service:{observed:'not_started'}}];
+  await h.ready();
+  assert.equal(h.timers.size,1);
+  setup={...setup,status:'failed',revision:3,error_code:'native_setup_interrupted',can_start:true,can_cancel:false};
+  await h.ui.refresh();assert.equal(h.timers.size,0,'failed 后停止轮询');
+  setup={...setup,status:'starting',revision:4,error_code:null,can_start:false,can_cancel:true};
+  await h.ui.refresh();assert.equal(h.timers.size,1);
+  setup={...setup,status:'not_required',revision:5,can_start:false,can_cancel:false};
+  await h.ui.refresh();assert.equal(h.timers.size,0,'not_required 后停止轮询');
+  setup={...setup,status:'starting',revision:6,can_start:false,can_cancel:true};
+  await h.ui.refresh();assert.equal(h.timers.size,1);
+  h.backend.roles[0].archived=true;
+  await h.ui.refresh();assert.equal(h.timers.size,0,'角色归档后停止轮询');
+
+  // 首加载（before === undefined）直接读到 ready：必须先读 native-setup 再刷名册，且传 readyMembers。
+  const order=[];
+  const hFirst=harness({handler:c=>{
+    if(c.path.endsWith('/native-setup')) { order.push('native-setup:ready'); return response({member_id:'agent:first',choice_id:'c',status:'ready',revision:5}); }
+  }});
+  hFirst.deps.refreshRoster=async(ready=[])=>{order.push(`refreshRoster:${ready.join(',')}`);};
+  hFirst.backend.roles=[{member_id:'agent:first',role_name:'F',runner:{runtime:'kimi-code'},service:{observed:'not_started'}}];
+  await hFirst.ready();
+  assert.deepEqual(order,['native-setup:ready','refreshRoster:agent:first']);
+  assert.equal(hFirst.timers.size,0);
+});
+
+test('授权翻为 ready 但名册刷新失败时：不误报授权读取失败、不隐藏重试面板、保留恢复能力',async()=>{
+  // 场景 A：手动点击“刷新授权状态”时名册刷新失败，保留原面板与可重试提示，下次点击恢复。
+  let setup={member_id:'agent:m1',choice_id:'c',status:'finalizing',revision:3,can_start:false,can_cancel:false};
+  const h=harness({handler:c=>c.path.endsWith('/native-setup')?response(setup):undefined});
+  let failRoster=false;
+  h.deps.refreshRoster=async()=>{ if(failRoster) throw new Error('503'); };
+  h.backend.roles=[{member_id:'agent:m1',role_name:'M1',runner:{runtime:'kimi-code'},service:{observed:'not_started'}}];
+  h.backend.rows=[{request_key:'role-m1-00000001',kind:'create',status:'provisioned',revision:3,credential_version:1,member_id:'agent:m1'}];
+  await h.ready();
+  assert.equal(h.timers.size,1);
+  setup={...setup,status:'ready',revision:4};
+  failRoster=true;
+  const refreshBtn=h.ui.rolePanel({member_id:'agent:m1'}).querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='刷新授权状态');
+  await refreshBtn.fire('click');
+  let panel=h.ui.rolePanel({member_id:'agent:m1'});
+  assert.equal(h.ui.state.nativeSetups.get('agent:m1').status,'finalizing','名册刷新失败不得提前落盘 ready');
+  assert.match(h.texts(panel),/官方授权已完成，但角色状态刷新失败/);
+  assert.doesNotMatch(h.texts(panel),/授权状态暂时无法读取/);
+  assert.equal(panel.querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='刷新授权状态').disabled,false);
+  assert.equal(h.timers.size,1,'原进行中状态保留轮询以自动恢复');
+  // 再次点击且名册恢复正常：隐藏授权卡片并停止轮询。
+  failRoster=false;
+  await panel.querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='刷新授权状态').fire('click');
+  assert.equal(h.ui.state.nativeSetups.get('agent:m1').status,'ready');
+  assert.equal(h.ui.rolePanel({member_id:'agent:m1'}).querySelectorAll().some(n=>n.className.includes('role-native-setup')),false);
+  assert.equal(h.timers.size,0);
+
+  // 场景 B：自动轮询 refresh() 读到 ready 但名册刷新失败，同样不得隐藏面板或停表。
+  let setup2={member_id:'agent:m2',choice_id:'c',status:'finalizing',revision:2,can_start:false,can_cancel:false};
+  const h2=harness({handler:c=>c.path.endsWith('/native-setup')?response(setup2):undefined});
+  let failRoster2=false;
+  h2.deps.refreshRoster=async()=>{ if(failRoster2) throw new Error('network'); };
+  h2.backend.roles=[{member_id:'agent:m2',role_name:'M2',runner:{runtime:'codex'},service:{observed:'not_started'}}];
+  h2.backend.rows=[{request_key:'role-m2-00000001',kind:'create',status:'provisioned',revision:3,credential_version:1,member_id:'agent:m2'}];
+  await h2.ready();
+  assert.equal(h2.timers.size,1);
+  setup2={...setup2,status:'ready',revision:3};
+  failRoster2=true;
+  const [t]=h2.timers.values();h2.timers.clear();t();await tick();await tick();
+  assert.equal(h2.ui.state.nativeSetups.get('agent:m2').status,'finalizing');
+  assert.match(h2.texts(h2.ui.rolePanel({member_id:'agent:m2'})),/官方授权已完成，但角色状态刷新失败/);
+  assert.equal(h2.timers.size,1,'自动轮询遇名册失败继续重试');
+  failRoster2=false;
+  const [t2]=h2.timers.values();h2.timers.clear();t2();await tick();await tick();
+  assert.equal(h2.ui.state.nativeSetups.get('agent:m2').status,'ready');
+  assert.equal(h2.timers.size,0);
+});
+
+test('官方授权失败、取消、切换项目过期响应与瞬态上下文波动均不锁死按钮或泄漏轮询',async()=>{
+  // 1) POST /native-setup/start 报错后：按钮解除禁用且展示报错。
+  let setup={member_id:'agent:codex1',choice_id:'c',status:'failed',revision:2,error_code:'native_setup_interrupted',can_start:true,can_cancel:false};
+  let failStart=true;
+  const h=harness({handler:c=>{
+    if(c.path.endsWith('/native-setup'))return response(setup);
+    if(c.method==='POST'&&c.path.endsWith('/native-setup/start')) {
+      if(failStart)return response({detail:'授权请求冲突'},409);
+      setup={...setup,status:'awaiting_authorization',revision:3,error_code:null,can_start:false,can_cancel:true};
+      return response(setup);
+    }
+    if(c.method==='POST'&&c.path.endsWith('/native-setup/cancel')) {
+      setup={...setup,status:'failed',revision:4,error_code:'native_authorization_canceled',can_start:true,can_cancel:false};
+      return response(setup);
+    }
+  }});
+  let lastDetailDisabled=null;
+  h.deps.renderDetails=()=>{
+    const btn=h.ui.rolePanel({member_id:'agent:codex1'})?.querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='刷新授权状态');
+    lastDetailDisabled=btn?btn.disabled:null;
+  };
+  h.backend.roles=[{member_id:'agent:codex1',role_name:'Sol',runner:{runtime:'codex'},service:{observed:'not_started'}}];
+  h.backend.rows=[{request_key:'role-codex-old-0001',kind:'create',status:'provisioned',revision:3,credential_version:1,member_id:'agent:codex1'}];
+  await h.ready();
+  assert.equal(h.timers.size,0);
+  await h.ui.rolePanel({member_id:'agent:codex1'}).querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='重试官方授权').fire('click');
+  assert.equal(lastDetailDisabled,false,'授权 POST 失败后详情按钮必须恢复可点');
+  assert.equal(h.ui.state.nativeBusy.has('agent:codex1'),false);
+  assert.match(h.texts(h.ui.rolePanel({member_id:'agent:codex1'})),/操作未完成（409），请刷新后重试/);
+  // 2) 重试进入 awaiting_authorization 开启轮询；取消后按钮恢复且轮询停止。
+  failStart=false;
+  await h.ui.rolePanel({member_id:'agent:codex1'}).querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='重试官方授权').fire('click');
+  assert.equal(h.timers.size,1,'跨会话重试 Codex 授权必须自动轮询');
+  await h.ui.rolePanel({member_id:'agent:codex1'}).querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='取消本次授权').fire('click');
+  assert.equal(lastDetailDisabled,false,'取消授权后详情按钮必须恢复可点');
+  assert.equal(h.timers.size,0,'取消授权后必须停止轮询');
+
+  // 3) POST 在途期间切换项目（stale epoch）：旧响应不污染新项目，也不泄漏定时器。
+  const postSwitch=deferred();
+  const hSwitch=harness({handler:c=>{
+    if(c.path.endsWith('/native-setup'))return response({member_id:'agent:sw',choice_id:'c',status:'required',revision:1,can_start:true,can_cancel:false});
+    if(c.method==='POST'&&c.path.endsWith('/native-setup/start'))return postSwitch.promise;
+  }});
+  hSwitch.backend.roles=[{member_id:'agent:sw',role_name:'SW',runner:{runtime:'kimi-code'},service:{observed:'not_started'}}];
+  hSwitch.backend.rows=[{request_key:'role-sw-00000001',kind:'create',status:'provisioned',revision:3,credential_version:1,member_id:'agent:sw'}];
+  await hSwitch.ready();
+  const oldBusy=hSwitch.ui.state.nativeBusy;
+  const inFlight=hSwitch.ui.rolePanel({member_id:'agent:sw'}).querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='开始官方授权').fire('click');
+  assert.equal(oldBusy.has('agent:sw'),true);
+  hSwitch.ctx.projectId='p2';hSwitch.backend.roles=[];hSwitch.ui.sync();await tick();
+  postSwitch.resolve(response({member_id:'agent:sw',choice_id:'c',status:'starting',revision:2,can_start:false,can_cancel:true}));
+  await inFlight;
+  assert.equal(oldBusy.has('agent:sw'),false);
+  assert.equal(hSwitch.ui.state.nativeSetups.size,0,'旧项目过期响应不得污染新项目状态');
+  assert.equal(hSwitch.timers.size,0,'旧项目过期响应不得在新项目泄漏轮询');
+
+  // 4) 未触发 sync() 时的瞬态 ctx.active 抖动：finally 仍须无条件释放原 nativeBusy 集合。
+  const postFlicker=deferred();
+  const hFlicker=harness({handler:c=>{
+    if(c.path.endsWith('/native-setup'))return response({member_id:'agent:fl',choice_id:'c',status:'required',revision:1,can_start:true,can_cancel:false});
+    if(c.method==='POST'&&c.path.endsWith('/native-setup/start'))return postFlicker.promise;
+  }});
+  hFlicker.backend.roles=[{member_id:'agent:fl',role_name:'FL',runner:{runtime:'kimi-code'},service:{observed:'not_started'}}];
+  hFlicker.backend.rows=[{request_key:'role-fl-00000001',kind:'create',status:'provisioned',revision:3,credential_version:1,member_id:'agent:fl'}];
+  await hFlicker.ready();
+  const flickerReq=hFlicker.ui.rolePanel({member_id:'agent:fl'}).querySelectorAll().find(n=>n.tagName==='BUTTON'&&n.textContent==='开始官方授权').fire('click');
+  assert.equal(hFlicker.ui.state.nativeBusy.has('agent:fl'),true);
+  hFlicker.ctx.active=false;
+  postFlicker.resolve(response({member_id:'agent:fl',choice_id:'c',status:'starting',revision:2,can_start:false,can_cancel:true}));
+  await flickerReq;
+  assert.equal(hFlicker.ui.state.nativeBusy.has('agent:fl'),false,'瞬态上下文失效时也必须清理 nativeBusy');
+});
+
+test('真实页面入口在授权翻为 ready 后清理陈旧 roleServiceUI.overlay/errors，且不误删其他运行中角色',async()=>{
+  let setup={member_id:'agent:k32f',choice_id:'c',status:'finalizing',revision:2,can_start:false,can_cancel:false};
+  const h=harness({handler:c=>{
+    if(c.path.endsWith('/roles/agent%3Ak32f/native-setup'))return response(setup);
+    if(c.path.endsWith('/roles/agent%3Arunning/native-setup'))return response({member_id:'agent:running',choice_id:'c',status:'ready',revision:1});
+  }});
+  h.backend.roles=[
+    {member_id:'agent:k32f',role_name:'k3.2f',runner:{runtime:'kimi-code'},service:{observed:'not_started'}},
+    {member_id:'agent:running',role_name:'K2.8',runner:{runtime:'kimi-code'},service:{observed:'running',readiness_service:'ready'}},
+  ];
+  const timers=new Map();let serial=0, agentLoads=0;
+  const roleServiceUI={
+    overlay:new Map([
+      ['agent:k32f',{member_id:'agent:k32f',observed:'failed',can_start:false,native_setup_status:'required',error_code:'native_authorization_required'}],
+      ['agent:running',{member_id:'agent:running',observed:'running',readiness_service:'ready',can_start:false,native_setup_status:'ready',error_code:null}],
+    ]),
+    errors:new Map([['agent:k32f','native_authorization_required'],['agent:running','other_error']]),
+    busy:new Set(),
+    pollBusy:true,
+    actionRefresh:0,
+  };
+  const browserWindow={confirm:()=>true,alert:()=>{},
+    setTimeout:fn=>{const id=++serial;timers.set(id,fn);return id;},
+    clearTimeout:id=>{timers.delete(id);}};
+  const context=vm.createContext({document:h.document,window:browserWindow,
+    setTimeout:browserWindow.setTimeout,clearTimeout:browserWindow.clearTimeout,
+    activeProjectId:'p',myId:'human:a',blackboardOpen:true,workspaceUI:{mode:'roles'},
+    currentMemberIsHuman:()=>true,workspaceSettingsSelected:()=>true,roleServiceUI,
+    apiFetch:h.deps.api,loadProjectAgents:async()=>{agentLoads+=1;},renderWorkspaceList:()=>{},renderTaskDetailsPanel:()=>{},
+    sessionStorage:h.deps.storage,crypto:require('node:crypto').webcrypto});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/role-creation.js'),'utf8')+'\nthis.testUI=roleRequestApp;',context);
+  const ui=context.testUI;ui.sync();await tick();await tick();
+  assert.equal(timers.size,1);
+  // k3.2f 仍处于 finalizing 时，不清理 overlay；其他运行中角色的 overlay 保持不动。
+  assert.equal(roleServiceUI.overlay.has('agent:k32f'),true);
+  assert.equal(roleServiceUI.overlay.has('agent:running'),true);
+  assert.equal(roleServiceUI.actionRefresh,0);
+  // k3.2f 翻为 ready 后：重读名册、清理 k3.2f 陈旧 overlay 与 native_authorization_required 错误、在 pollBusy 时触发补刷，且保留 agent:running。
+  const loadsBefore=agentLoads;
+  setup={...setup,status:'ready',revision:3};
+  const [id,callback]=timers.entries().next().value;timers.delete(id);callback();await tick();await tick();
+  assert.equal(agentLoads,loadsBefore+1);
+  assert.equal(roleServiceUI.overlay.has('agent:k32f'),false,'ready 后必须清除陈旧未授权 overlay');
+  assert.equal(roleServiceUI.errors.has('agent:k32f'),false,'ready 后必须清除 native_authorization_required 错误');
+  assert.equal(roleServiceUI.actionRefresh,1,'pollBusy 期间失效 overlay 须递增 actionRefresh 防止旧响应回写');
+  assert.equal(roleServiceUI.overlay.has('agent:running'),true,'其他已就绪运行中角色 overlay 不得被误删');
+  assert.equal(roleServiceUI.errors.get('agent:running'),'other_error');
+  assert.equal(timers.size,0);
+});
+
 test('已归档Kimi角色不展示登录配置命令',async()=>{
   const h=harness();
   h.backend.roles=[{member_id:'agent:new',role_name:'K',archived:true,runner:{runtime:'kimi-code'},service:{observed:'stopped'}}];

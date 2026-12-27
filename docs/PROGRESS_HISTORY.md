@@ -1,5 +1,26 @@
 # 开发历史 · TALK
 
+## 2026-12-27 · Kimi Code / Codex 官方授权进行中自动轮询与详情按钮同步修复
+
+- **起因**：用户完成上一片（`da23258`）实机验收并确认其余全部通过，但反馈在 `memory` 项目对 `k3.2f`（Kimi Code 角色）执行官方授权时，页面一直卡在「正在启动官方授权…」。只读公开接口核查确认后端实际已在 18:13:38 转为 `status: "ready"`（`native_login: "configured"`、`can_start: true`），问题出在 `web/role-creation.js` 的前端轮询与状态同步逻辑：
+  1. `schedule()` 仅在 `runtime === "codex"` 且命中 `recentKeys` 时开启 3 秒轮询，导致所有 Kimi Code 角色与跨会话重试的 Codex 角色点击「开始官方授权」返回 `starting` 后永不轮询；
+  2. `mutateNativeSetup()` 在 `nativeBusy` 期间触发 `refresh()` 重绘角色详情（使按钮变灰），但 `finally` 释放 `nativeBusy` 后只调 `render()` 未调 `deps.renderDetails()`，导致角色详情内的「刷新授权状态 / 取消本次授权」按钮永久保持禁用；
+  3. 授权翻为 `ready` 时缺少有序名册刷新与陈旧 `roleServiceUI.overlay` 清理，在多角色轮询或「全部启动」后可能导致角色「启动」按钮仍被旧未授权覆盖层锁死。
+- **核心改动**：
+  - `web/role-creation.js`：
+    - `schedule()` 对任意未归档 `kimi-code` / `codex` 角色的 `starting` / `awaiting_authorization` / `finalizing` 进行中状态自动启用 3 秒轮询（不依赖 `recentKeys`），到达终态、归档或离页即停表；保留 `required` 仅对本会话新建 `codex` 角色轮询，避免空闲 Kimi 角色空转。
+    - `mutateNativeSetup()` 在进入与退出 `nativeBusy` 时同步调用 `deps.renderDetails()`，并在 `finally` 无条件释放捕获的原 `nativeBusy` 集合，消除按钮永久禁用与瞬态上下文波动锁死。
+    - `refresh()` 改为先并行读取未归档 `kimi-code`/`codex` 角色的 `native-setup` 再统一执行单次 `deps.refreshRoster(readyMembers)`；新增 `ready` 态（含首加载、自动轮询、手动刷新及 POST 直返 `ready`）延迟至名册刷新成功后才落盘，若名册刷新失败则保留原面板与可重试提示而不误报授权读取失败、不隐藏重试入口。
+    - `roleRequestApp.refreshRoster()` 在 `loadProjectAgents()` 成功后按项目/账号一致性校验清理 `readyMembers` 中陈旧的未授权 `roleServiceUI.overlay`（非 `ready` 的 `native_setup_status` 或 `native_authorization_required`）与对应错误，不误触其他已就绪运行中角色，并在 `pollBusy` 在途时递增 `actionRefresh` 防止旧响应回写。
+  - `web/index.html`：将 `/role-creation.js` 缓存版本更新为 `?v=20261227-native-setup-poll` 并对齐缩进。
+  - `tests/workspace_role_creation.test.cjs`：新增 5 组覆盖 Kimi 异步轮询与防双击、跨会话进行中轮询与终止边界、首加载顺序、`refreshRoster()` 失败恢复、授权失败/取消/切项过期响应/瞬态抖动，以及 `roleRequestApp` 清理陈旧 `roleServiceUI.overlay/errors` 的前端单测。
+- **测试与独立复核**：
+  - 语法与空白检查：`node --check web/role-creation.js` 与 `git diff --check` 全过。
+  - 前端回归：7 组 Node UI 测试套件（`workspace_role_creation` / `workspace_role_creation_integration` / `workspace_role_catalog` / `workspace_project_switch` / `workspace_role_services` / `workspace_ui` / `conversation_observer_ui`）**181 pass, 0 fail**。
+  - 独立只读对抗复核（`d3f161ef-dd44-47fb-8ab1-06ad52ae412b`）：首审提出 1×P1（`loadNativeSetup()` 中 `refreshRoster()` 抛错污染错误并卡死界面）+ 3×P2（`refresh()` 顺序竞态与 N+1 请求、`roleServiceUI.overlay` 遮蔽名册、失败/边界单测缺口）+ 3×Minor → 集中返修并补全对抗单测后，第 2 轮定向复验 **`APPROVED`**（独立复跑 4 组角色创建测试 85/85 通过）。
+  - 已知既有问题（非本片引入）：`tests/workspace_role_settings.test.cjs` 存在既有 11 项失败、`tests/test_role_creation_web_ui.py:38` 存在既有旧版本查询串断言，均保持本片外不改。
+- **边界与待人工验收**：未修改后端授权状态机、权限或协议，未触碰现网 TALK 进程、生产 DB 或私钥；用户强刷新 TALK 页面（或关闭重开窗口加载 `?v=20261227-native-setup-poll`）即可在后续 Kimi Code / Codex 官方授权中自动轮询推进至授权链接与就绪解锁（无需重启后端服务）。
+
 ## 2026-12-27 · 多项目本机运行时按需激活与退服全停修复
 
 - **起因**：用户反馈 `memory` 项目已有角色 `neon` 重启后显示「无法确认执行端仍在运行，请先检查服务宿主；确认停止前不能重复启动。」且新增的两个角色 `Helium` / `k3.2f` 一直停在「等待宿主」。只读核查公开接口与进程列表确认：`mind` 项目的 3 个历史角色存在完全一致症状，全机仅主项目 `TALK` 拉起了 `talk_runtime`。根因为启动路径仅预拉单一主项目、角色创建/恢复/删除路由未按需拉起对应项目宿主、且退出服务仅停主项目导致其余项目角色未释放归属。用户确认采用“**按当前项目按需拉起（已拉起忽略、不预拉未用项目）+ 终端 MCP 接入已绑定项目时按需激活 + 退出服务时优雅全停全部已拉起项目**”方案，授权由当前 Antigravity 会话直接开发自测并做独立只读对抗复核；现网保持不动，待修复落地重启 TALK 后自动恢复。

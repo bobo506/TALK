@@ -197,16 +197,32 @@ function createRoleRequestUI(deps) {
   }
   async function loadNativeSetup(role, epoch = state.epoch, paint = true) {
     const member = role?.member_id;
-    if (!member || !human() || state.nativeBusy.has(member)) return;
+    if (!member || !human() || state.nativeBusy.has(member)) return null;
     const seq = (state.nativeReadSeq.get(member) || 0) + 1;
     state.nativeReadSeq.set(member, seq);
     const fresh = () => current(epoch) && state.nativeReadSeq.get(member) === seq;
     try {
       const row = await api(`${base()}/roles/${encodeURIComponent(member)}/native-setup`);
-      if (!fresh() || row.member_id !== member) return;
+      if (!fresh() || row.member_id !== member) return null;
       const before = state.nativeSetups.get(member);
       const clean = nativePublic(row);
       if (clean) {
+        const newlyReady = clean.status === "ready" && before?.status !== "ready";
+        if (newlyReady && !paint) {
+          // 由 refresh() 先刷新名册后再落盘 ready，避免首加载竞态、重复请求与刷新失败卡死。
+          state.nativeErrors.delete(member);
+          return { member, clean, seq };
+        }
+        if (newlyReady) {
+          state.nativeErrors.delete(member);
+          try {
+            await deps.refreshRoster([member]);
+          } catch (_) {
+            if (fresh()) state.nativeErrors.set(member, "官方授权已完成，但角色状态刷新失败，请点击“刷新授权状态”重试。");
+            return null;
+          }
+          if (!fresh()) return null;
+        }
         state.nativeSetups.set(member, clean);
         const recent = state.rows.some(item => item.member_id === member && state.recentKeys.includes(item.request_key));
         if (clean.status === "failed" && (!before || before.status !== "failed") && (before || recent)) {
@@ -220,23 +236,36 @@ function createRoleRequestUI(deps) {
     } finally {
       if (paint && fresh()) { render(); deps.renderDetails(); schedule(); }
     }
+    return null;
   }
   async function mutateNativeSetup(role, action) {
     const member = role?.member_id, row = state.nativeSetups.get(member);
     if (!member || !row || state.nativeBusy.has(member) || !human()) return;
     state.nativeReadSeq.set(member, (state.nativeReadSeq.get(member) || 0) + 1);
-    const epoch = state.epoch; state.nativeBusy.add(member); state.nativeErrors.delete(member); render();
+    const epoch = state.epoch, busy = state.nativeBusy;
+    busy.add(member); state.nativeErrors.delete(member); render(); deps.renderDetails();
     try {
       const result = await api(`${base()}/roles/${encodeURIComponent(member)}/native-setup/${action}`,
         { confirm: true, expected_revision: row.revision });
       if (!current(epoch) || result.member_id !== member) return;
       const clean = nativePublic(result); if (!clean) throw new Error("授权状态不完整。");
-      state.nativeSetups.set(member, clean);
-      await refresh();
+      const newlyReady = clean.status === "ready" && row.status !== "ready";
+      if (!newlyReady) state.nativeSetups.set(member, clean);
+      const refreshed = await refresh(newlyReady ? [member] : []);
+      if (!current(epoch)) return;
+      if (newlyReady) {
+        if (refreshed) {
+          state.nativeSetups.set(member, clean);
+          state.nativeErrors.delete(member);
+        } else {
+          state.nativeErrors.set(member, "官方授权已完成，但角色状态刷新失败，请点击“刷新授权状态”重试。");
+        }
+      }
     } catch (err) {
       if (current(epoch)) state.nativeErrors.set(member, err.status ? err.message : "授权结果尚未确认，请刷新后重试。");
     } finally {
-      if (current(epoch)) { state.nativeBusy.delete(member); render(); schedule(); }
+      busy.delete(member);
+      if (current(epoch)) { render(); deps.renderDetails(); schedule(); }
     }
   }
   // 保留同一个验证码内的选择，以便轮询重绘后继续手动复制。
@@ -466,8 +495,15 @@ function createRoleRequestUI(deps) {
       return service?.observed !== "running" && service?.observed !== "failed";
     })
       || [...state.nativeSetups.entries()].some(([member, row]) => {
-        if (!["required", "starting", "awaiting_authorization", "finalizing"].includes(row.status)) return false;
-        if (state.roles.find(role => role.member_id === member)?.runner.runtime !== "codex") return false;
+        if (!row || !["required", "starting", "awaiting_authorization", "finalizing"].includes(row.status)) return false;
+        const role = state.roles.find(item => item.member_id === member);
+        if (!role || role.archived === true) return false;
+        const runtime = role.runner?.runtime;
+        if (!["kimi-code", "codex"].includes(runtime)) return false;
+        // 进行中的官方授权/模型准备（含 Kimi Code 与 Codex，无论是否本页新建）持续轮询至 ready/failed。
+        if (["starting", "awaiting_authorization", "finalizing"].includes(row.status)) return true;
+        // 仅 Codex 新建角色会在后台自动推进 required 状态；Kimi 的 required 等待人工点击开始，不空转轮询。
+        if (runtime !== "codex") return false;
         return state.rows.some(item => item.member_id === member
           && (state.recentKeys.includes(item.request_key) || ["requested", "leased", "created"].includes(item.status)));
       }))) {
@@ -499,13 +535,13 @@ function createRoleRequestUI(deps) {
       || priority(a) - priority(b));
     return { rows: ordered, limited: groups.some(rows => rows.length >= 200) };
   }
-  async function refresh() {
-    if (!state.active) return;
+  async function refresh(extraReadyMembers = []) {
+    if (!state.active) return false;
     const epoch = state.epoch, seq = ++state.seq, prefix = base(); state.loading = true;
     const previousRows = new Map(state.rows.map(row => [row.request_key, row]));
     try {
       const [host, requests, roles] = await Promise.all([api(`${prefix}/role-provision-host`), readRows(prefix, epoch, seq), api(`${prefix}/roles`)]);
-      if (!current(epoch) || seq !== state.seq) return;
+      if (!current(epoch) || seq !== state.seq) return false;
       if (!host || typeof host.enabled !== "boolean" || !requests || !Array.isArray(roles)) throw new Error("服务返回的配置事实不完整，请刷新后重试。");
       state.host = { enabled: host.enabled, host_label: host.host_label, config_version: host.config_version };
       state.rows = requests.rows; state.limited = requests.limited;
@@ -552,13 +588,43 @@ function createRoleRequestUI(deps) {
       }
       state.supported = true; state.error = "";
       if (state.modalRow) state.modalRow = state.rows.find(r => r.request_key === state.modalRow.request_key) || state.modalRow;
-      // 新成员由宿主创建后，重读既有名册；不制造临时member或伪造角色行。
-      await deps.refreshRoster(); if (!current(epoch) || seq !== state.seq) return;
-      await Promise.all(state.roles.filter(role => ["kimi-code", "codex"].includes(role.runner.runtime)).map(role => loadNativeSetup(role, epoch, false)));
+      // 先读授权状态再统一刷新名册，消除首加载竞态与重复请求；仅当名册刷新成功后才落盘 ready。
+      const nativeResults = await Promise.all(
+        state.roles
+          .filter(role => role.archived !== true && ["kimi-code", "codex"].includes(role.runner.runtime))
+          .map(role => loadNativeSetup(role, epoch, false)),
+      );
+      if (!current(epoch) || seq !== state.seq) return false;
+      const deferredReady = nativeResults.filter(Boolean);
+      const readyMembers = [...new Set([
+        ...(Array.isArray(extraReadyMembers) ? extraReadyMembers : []),
+        ...deferredReady.map(item => item.member),
+        ...[...state.nativeSetups.entries()].filter(([, row]) => row?.status === "ready").map(([member]) => member),
+      ])];
+      try {
+        await deps.refreshRoster(readyMembers);
+      } catch (err) {
+        if (!current(epoch) || seq !== state.seq) return false;
+        for (const item of deferredReady) {
+          if (state.nativeReadSeq.get(item.member) === item.seq) {
+            state.nativeErrors.set(item.member, "官方授权已完成，但角色状态刷新失败，请点击“刷新授权状态”重试。");
+          }
+        }
+        throw err;
+      }
+      if (!current(epoch) || seq !== state.seq) return false;
+      for (const item of deferredReady) {
+        if (state.nativeReadSeq.get(item.member) === item.seq) {
+          state.nativeSetups.set(item.member, item.clean);
+          state.nativeErrors.delete(item.member);
+        }
+      }
+      return true;
     } catch (err) {
-      if (!current(epoch) || seq !== state.seq) return;
+      if (!current(epoch) || seq !== state.seq) return false;
       state.error = err.status ? err.message : "配置进度暂时无法读取，请刷新重试。";
       if (err.status === 404) state.supported = false;
+      return false;
     } finally {
       if (current(epoch) && seq === state.seq) { state.loading = false; render(); deps.renderDetails(); schedule(); }
     }
@@ -855,7 +921,34 @@ const roleRequestApp = typeof document === "undefined" ? null : createRoleReques
   // 浏览器定时器要求 Window 接收者；不能经 deps.setTimeout 改成普通对象调用。
   setTimeout: (callback, delay) => window.setTimeout(callback, delay),
   clearTimeout: timer => window.clearTimeout(timer),
-  refreshRoster: async () => { await loadProjectAgents(); },
+  refreshRoster: async (readyMembers = []) => {
+    const projectId = activeProjectId, accountId = myId;
+    await loadProjectAgents();
+    if (projectId !== activeProjectId || accountId !== myId) return;
+    if (typeof roleServiceUI !== "object" || !roleServiceUI
+      || typeof roleServiceUI.overlay?.get !== "function"
+      || typeof roleServiceUI.overlay?.delete !== "function") return;
+    let invalidated = false;
+    for (const memberId of Array.isArray(readyMembers) ? readyMembers : []) {
+      if (!memberId || roleServiceUI.busy?.has?.(memberId)) continue;
+      const overlay = roleServiceUI.overlay.get(memberId);
+      const staleOverlay = Boolean(overlay) && (
+        (overlay.native_setup_status && overlay.native_setup_status !== "ready")
+        || overlay.error_code === "native_authorization_required"
+      );
+      if (staleOverlay) {
+        roleServiceUI.overlay.delete(memberId);
+        invalidated = true;
+      }
+      if (roleServiceUI.errors?.get?.(memberId) === "native_authorization_required") {
+        roleServiceUI.errors.delete(memberId);
+        invalidated = true;
+      }
+    }
+    if (invalidated && roleServiceUI.pollBusy) {
+      roleServiceUI.actionRefresh = (roleServiceUI.actionRefresh || 0) + 1;
+    }
+  },
   renderDetails: () => { renderWorkspaceList(); renderTaskDetailsPanel(); },
   selectRole: id => { workspaceUI.roleSelection = "role"; workspaceUI.selectedRole = id; renderWorkspaceList(); renderTaskDetailsPanel(); },
 });
