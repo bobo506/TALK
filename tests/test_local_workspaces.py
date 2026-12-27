@@ -306,12 +306,111 @@ class LocalWorkspaceTests(unittest.TestCase):
             session.add(row)
             session.commit()
         self.assertTrue(join("agent-test-key").json()["already"])
+        self.assertGreaterEqual(self.ensure.call_count, 3)
+        self.assertEqual(self.ensure.call_args.args[1], project_id)
+        # Best-effort activation failure must not fail agent join.
+        self.ensure.side_effect = RuntimeError("runtime down")
+        self.assertEqual(join("agent-test-key").status_code, 200)
+        self.ensure.side_effect = None
         with Session(self.engine) as session:
             rows = session.exec(select(ProjectAgent)).all()
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0].business_role, "dev")
             self.assertEqual(session.exec(select(ProjectRole)).all(), [])
         self.assertFalse((self.home / ".talk/keys").exists())
+
+    def test_activate_workspace_authorization_and_idempotence(self):
+        project_id = self.call().json()["project_id"]
+        self.ensure.reset_mock()
+        client = TestClient(main.app, client=("127.0.0.1", 50000))
+        self.assertEqual(
+            client.post(f"/api/local/workspaces/{project_id}/activate",
+                        headers={"X-API-Key": "agent-test-key"}).status_code,
+            403,
+        )
+        self.assertEqual(client.post("/api/local/workspaces/prj_missing/activate").status_code, 404)
+        self.ensure.side_effect = ["requested", "already_running", "disabled"]
+        for expected in ("requested", "already_running", "disabled"):
+            resp = client.post(f"/api/local/workspaces/{project_id}/activate")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(resp.json(), {"project_id": project_id, "runtime_state": expected})
+        self.assertEqual(self.ensure.call_count, 3)
+        self.ensure.side_effect = RuntimeError("spawn failed")
+        resp = client.post(f"/api/local/workspaces/{project_id}/activate")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], "local_runtime_unavailable")
+
+    def test_role_requests_and_deletion_activate_project_runtime_on_demand(self):
+        self.template["kimi"] = {"enabled": True, "task_profiles": {}}
+        with patch("shutil.which", return_value="kimi"):
+            project_id = self.call().json()["project_id"]
+        self.ensure.reset_mock()
+        client = TestClient(main.app, client=("127.0.0.1", 50000))
+        choices = client.get(f"/api/runners/{KIMI_RUNNER_ID}/model-choices").json()
+        choice_id = choices[0]["choice_id"]
+        # 1) Create role request triggers on-demand ensure_local_runtime(engine, project_id).
+        req_resp = client.post(f"/api/projects/{project_id}/role-requests", json={
+            "request_key": "req-activate-001", "kind": "create", "confirm": True,
+            "role_name": "K3", "runner_id": KIMI_RUNNER_ID, "choice_id": choice_id,
+        })
+        self.assertEqual(req_resp.status_code, 201, req_resp.text)
+        self.assertEqual(self.ensure.call_count, 1)
+        self.assertEqual(self.ensure.call_args.args[1], project_id)
+        # 2) Enable provision host triggers on-demand activation.
+        host = client.get(f"/api/projects/{project_id}/role-provision-host").json()
+        client.post(f"/api/projects/{project_id}/role-provision-host/disable",
+                    json={"expected_version": host["config_version"]})
+        host = client.get(f"/api/projects/{project_id}/role-provision-host").json()
+        en_resp = client.post(f"/api/projects/{project_id}/role-provision-host/enable",
+                              json={"host_label": "local", "expected_version": host["config_version"]})
+        self.assertEqual(en_resp.status_code, 200, en_resp.text)
+        self.assertEqual(self.ensure.call_count, 2)
+        self.assertEqual(self.ensure.call_args.args[1], project_id)
+        # 3) Resume failed request triggers on-demand activation.
+        claim_resp = client.post(f"/api/projects/{project_id}/role-requests/req-activate-001/claim", json={
+            "host": "local", "expected_revision": req_resp.json()["revision"],
+        })
+        self.assertEqual(claim_resp.status_code, 200, claim_resp.text)
+        claimed = claim_resp.json()
+        rep_resp = client.post(f"/api/projects/{project_id}/role-requests/req-activate-001/report", json={
+            "lease_token": claimed["lease_token"], "expected_revision": claimed["revision"],
+            "outcome": "failed", "error_code": "preflight_failed",
+        })
+        self.assertEqual(rep_resp.status_code, 200, rep_resp.text)
+        res_resp = client.post(f"/api/projects/{project_id}/role-requests/req-activate-001/resume", json={
+            "expected_revision": rep_resp.json()["revision"], "confirm": True,
+        })
+        self.assertEqual(res_resp.status_code, 200, res_resp.text)
+        self.assertEqual(self.ensure.call_count, 3)
+        self.assertEqual(self.ensure.call_args.args[1], project_id)
+        # 4) Role deletion triggers on-demand activation for local cleanup.
+        created = client.post(f"/api/projects/{project_id}/roles", json={
+            "operation_key": "op-del-act-001", "role_name": "ToDelete",
+            "runner_id": KIMI_RUNNER_ID, "choice_id": choice_id,
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        member_id = created.json()["role"]["member_id"]
+        from urllib.parse import quote
+        del_resp = client.post(f"/api/projects/{project_id}/roles/{quote(member_id, safe='')}/delete",
+                               json={"confirm_member_id": member_id})
+        self.assertEqual(del_resp.status_code, 200, del_resp.text)
+        self.assertEqual(self.ensure.call_count, 4)
+        self.assertEqual(self.ensure.call_args.args[1], project_id)
+
+    def test_read_only_gets_and_server_lifespan_never_spawn_runtime(self):
+        project_id = self.call().json()["project_id"]
+        self.ensure.reset_mock()
+        with TestClient(main.app, client=("127.0.0.1", 50000)) as client:
+            for path in (
+                "/api/projects",
+                f"/api/projects/{project_id}/roles",
+                f"/api/projects/{project_id}/role-services",
+                f"/api/projects/{project_id}/role-requests",
+                f"/api/projects/{project_id}/role-provision-host",
+                f"/api/projects/{project_id}/workspace-diagnostics",
+            ):
+                self.assertEqual(client.get(path).status_code, 200, path)
+        self.ensure.assert_not_called()
 
     def test_join_concurrent(self):
         project_id = self.call().json()["project_id"]

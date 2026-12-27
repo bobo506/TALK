@@ -288,14 +288,8 @@ async def _server_lifespan(app: FastAPI):
         with Session(engine) as session:
             ensure_local_operator(session)
     logger.info("Authentication mode: %s", db.AUTH_MODE)
-    from server.local_runtime import ensure_local_runtime
-    try:
-        runtime_state = ensure_local_runtime(engine)
-        logger.info("Local runtime: %s", runtime_state, extra={"event": "local_runtime_start"})
-    except Exception as exc:
-        # 仅记录类型，避免本机清单路径/凭据/命令进入公开日志。
-        logger.error("Local runtime unavailable: %s", type(exc).__name__, extra={"event": "local_runtime_start_failed"})
-        _backend_failure(app, "local_runtime", exc, stage="startup")
+    # 各项目本机运行时按当前活动项目按需激活，不再在 API 启动时无条件预拉主项目。
+    logger.info("Local runtime mode: on_demand", extra={"event": "local_runtime_on_demand"})
     with Session(engine) as session:
         cleanup_stats = files.purge_expired_files(session, FILE_RETENTION_DAYS)
     if FILE_RETENTION_DAYS > 0:

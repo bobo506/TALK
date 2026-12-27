@@ -132,6 +132,21 @@ class WorkspaceJoin(BaseModel):
     project_id: str
 
 
+@router.post("/{project_id}/activate")
+def activate_workspace(project_id: str, current: Member = Depends(get_current_member),
+                       session: Session = Depends(get_session)):
+    """Idempotently start the bound local runtime for the currently active project."""
+    if current.kind != "human":
+        raise HTTPException(403, "human_required")
+    if session.get(Project, project_id) is None:
+        raise HTTPException(404, "project_not_found")
+    try:
+        state = local_runtime.ensure_local_runtime(session.get_bind(), project_id)
+    except Exception as exc:
+        raise HTTPException(503, "local_runtime_unavailable") from exc
+    return {"project_id": project_id, "runtime_state": state}
+
+
 @router.post("/join")
 def join_workspace(body: WorkspaceJoin, current: Member = Depends(get_current_member),
                    session: Session = Depends(get_session)):
@@ -143,6 +158,8 @@ def join_workspace(body: WorkspaceJoin, current: Member = Depends(get_current_me
     if session.get(Project, body.project_id) is None:
         raise HTTPException(404, "project_not_found")
     if session.get(ProjectAgent, (body.project_id, member_id)) is not None:
+        session.rollback()
+        local_runtime.ensure_local_runtime_best_effort(session.get_bind(), body.project_id)
         return {"project_id": body.project_id, "member_id": member_id, "joined": True, "already": True}
     session.add(ProjectAgent(project_id=body.project_id, member_id=member_id))
     try:
@@ -151,7 +168,9 @@ def join_workspace(body: WorkspaceJoin, current: Member = Depends(get_current_me
         session.rollback()
         if session.get(ProjectAgent, (body.project_id, member_id)) is None:
             raise
+        local_runtime.ensure_local_runtime_best_effort(session.get_bind(), body.project_id)
         return {"project_id": body.project_id, "member_id": member_id, "joined": True, "already": True}
+    local_runtime.ensure_local_runtime_best_effort(session.get_bind(), body.project_id)
     return {"project_id": body.project_id, "member_id": member_id, "joined": True, "already": False}
 
 

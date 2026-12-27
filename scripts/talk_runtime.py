@@ -47,7 +47,7 @@ SHUTDOWN_PHASES = {"idle", "waiting_startup", "waiting_worker", "stopping_roles"
                    "draining_hosts", "stopping_api", "complete"}
 EXITED_PROCESS_STATES = {"absent", "exited", "previous_boot", "pid_reused"}
 SHUTDOWN_ERROR_CODES = RUNTIME_ERROR_CODES | HOST_ERROR_CODES | frozenset({
-    "runtime_startup_stop_timeout", "OSError", "HostError", "ValueError",
+    "runtime_startup_stop_timeout", "runtime_attached_stop_failed", "OSError", "HostError", "ValueError",
 })
 
 
@@ -1178,6 +1178,143 @@ class TalkRuntime:
         if self.api_control_file is not None and self.api_control_file.exists():
             self.api_control_file.unlink()
 
+    def _normalized_loopback_url(self, value):
+        parsed = urlparse(str(value or ""))
+        host = (parsed.hostname or "").lower()
+        if host == "localhost":
+            host = "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return (parsed.scheme.lower(), host, port)
+
+    def _own_database_path(self):
+        try:
+            own_pointer = json.loads((self.project_root / ".talk" / "runtime.local.json").read_text(encoding="utf-8"))
+            if (isinstance(own_pointer, dict) and own_pointer.get("schema") == "talk-local-runtime-1"
+                    and isinstance(own_pointer.get("database_file"), str)
+                    and Path(own_pointer["database_file"]).is_absolute()):
+                return Path(own_pointer["database_file"]).resolve()
+        except (OSError, ValueError):
+            pass
+        try:
+            import tomllib
+            cfg_path = Path(os.environ.get("TALK_CONFIG") or ROOT / "config.toml")
+            with cfg_path.open("rb") as stream:
+                db_raw = tomllib.load(stream)["storage"]["db_path"]
+            db_path = Path(db_raw)
+            if not db_path.is_absolute():
+                db_path = Path(os.environ.get("TALK_HOME") or ROOT) / db_path
+            return db_path.resolve()
+        except Exception:
+            return None
+
+    def _stop_attached_runtimes(self):
+        """Stop running sibling workspace runtimes before shutting down an owned API."""
+        if self.api is None:
+            return
+        if self.api.poll() is not None:
+            return
+        from server.local_runtime import is_runtime_running
+        own_db = self._own_database_path()
+        if own_db is None:
+            return
+        try:
+            payload = self.request("GET", "/api/projects")
+        except Exception:
+            if self.api.poll() is None:
+                raise RuntimeErrorCode("runtime_attached_stop_failed") from None
+            return
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            return
+        own_url = self._normalized_loopback_url(self.config.get("base_url"))
+        targets = []
+        seen_configs = set()
+        if self.config_path is not None:
+            try:
+                seen_configs.add(os.path.normcase(str(self.config_path.resolve())))
+            except (OSError, ValueError):
+                pass
+        seen_states = set()
+        try:
+            seen_states.add(os.path.normcase(str(Path(self.config["state_dir"]).resolve())))
+        except (OSError, ValueError):
+            pass
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            pid = row.get("project_id")
+            root_raw = row.get("project_root_path")
+            if not isinstance(pid, str) or not pid or pid == self.project or not isinstance(root_raw, str):
+                continue
+            root = Path(root_raw)
+            if not root.is_absolute():
+                continue
+            try:
+                pointer = json.loads((root / ".talk" / "runtime.local.json").read_text(encoding="utf-8"))
+                if not isinstance(pointer, dict) or pointer.get("schema") != "talk-local-runtime-1":
+                    continue
+                db_raw = pointer.get("database_file")
+                if not isinstance(db_raw, str) or not Path(db_raw).is_absolute() or Path(db_raw).resolve() != own_db:
+                    continue
+                cfg_raw = pointer.get("config_file")
+                if not isinstance(cfg_raw, str) or not Path(cfg_raw).is_absolute():
+                    continue
+                cfg_path = Path(cfg_raw).resolve()
+                cfg_key = os.path.normcase(str(cfg_path))
+                if cfg_key in seen_configs or not cfg_path.is_file():
+                    continue
+                cfg = load_config(cfg_path)
+                state_key = os.path.normcase(str(Path(cfg["state_dir"]).resolve()))
+                if (state_key in seen_states
+                        or cfg.get("project_id") != pid
+                        or Path(cfg["project_root"]).resolve() != root.resolve()
+                        or self._normalized_loopback_url(cfg.get("base_url")) != own_url):
+                    continue
+                if is_runtime_running(cfg):
+                    seen_configs.add(cfg_key)
+                    seen_states.add(state_key)
+                    targets.append(str(cfg_path))
+            except Exception:
+                continue
+        if not targets:
+            return
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        processes = []
+        try:
+            for cfg_path in targets:
+                processes.append(subprocess.Popen(
+                    [sys.executable, "-B", "-X", "utf8", "-m", "scripts.talk_runtime",
+                     "stop", "--config", cfg_path, "--apply", "--wait", "--wait-seconds", "90"],
+                    cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    **({"creationflags": flags, "startupinfo": rsh._hidden_startupinfo()} if os.name == "nt" else {}),
+                ))
+        except OSError:
+            for proc in processes:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            raise RuntimeErrorCode("runtime_attached_stop_failed") from None
+        deadline = self.clock() + 100
+        while True:
+            pending = [proc for proc in processes if proc.poll() is None]
+            if not pending:
+                break
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                for proc in pending:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                raise RuntimeErrorCode("runtime_attached_stop_failed")
+            self._shutdown_progress("stopping_api")
+            self.sleep(min(1.0, remaining))
+        codes = [proc.returncode for proc in processes]
+        if any(code != 0 for code in codes):
+            raise RuntimeErrorCode("runtime_attached_stop_failed")
+
     def _stop_api(self):
         if self.api and self.api.poll() is None:
             if self.api_control_file is None:
@@ -1290,6 +1427,7 @@ class TalkRuntime:
             if marker.read_text(encoding="utf-8") == "talk-runtime-stop\n":
                 marker.unlink()
         self._shutdown_progress("stopping_api")
+        self._stop_attached_runtimes()
         self._stop_api()
         self.shutdown_phase = "complete"
         self.shutdown_pending = []
@@ -1444,10 +1582,10 @@ def main(argv=None):
     health_file=private/"health.json"
     # PID可能在电脑重启后复用；单实例由下方OS锁证明，旧健康PID不能阻止恢复。
     stop_file=private/"stop.request"
-    if stop_file.exists():
-        if not health_file.exists() or json.loads(health_file.read_text(encoding="utf-8")).get("state")!="stopped":raise RuntimeErrorCode("runtime_stop_marker_requires_review")
-        stop_file.unlink()
     if args.detach:
+        if stop_file.exists():
+            if not health_file.exists() or json.loads(health_file.read_text(encoding="utf-8")).get("state")!="stopped":raise RuntimeErrorCode("runtime_stop_marker_requires_review")
+            stop_file.unlink(missing_ok=True)
         command=[sys.executable,"-B","-X","utf8","-m","scripts.talk_runtime","serve","--config",str(Path(args.config).resolve()),"--apply"]
         if args.attach_api:command.append("--attach-api")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW | subprocess.CREATE_BREAKAWAY_FROM_JOB if os.name=="nt" else 0
@@ -1469,12 +1607,15 @@ def main(argv=None):
                     raise RuntimeErrorCode("runtime_detach_retry_failed") from retry_exc
         print(json.dumps({"started_launcher_pid":child.pid,"note":"Check status for actual readiness."}));return 0
     from server.local_runtime import bind_local_runtime
-    bind_local_runtime(args.config, config)
     runtime=TalkRuntime(config,attach_api=args.attach_api,config_path=Path(args.config).resolve())
     def stopping(*_):runtime.stopping=True
     signal.signal(signal.SIGINT,stopping)
     if hasattr(signal,"SIGBREAK"):signal.signal(signal.SIGBREAK,stopping)
     with launcher_lock(private):
+        if stop_file.exists():
+            if not health_file.exists() or json.loads(health_file.read_text(encoding="utf-8")).get("state")!="stopped":raise RuntimeErrorCode("runtime_stop_marker_requires_review")
+            stop_file.unlink(missing_ok=True)
+        bind_local_runtime(args.config, config)
         runtime.serve()
     return 0
 

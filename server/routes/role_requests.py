@@ -19,6 +19,7 @@ from sqlmodel import Session
 
 from server.auth import get_current_member
 from server.db import get_session
+from server.local_runtime import ensure_local_runtime_best_effort
 from server.models import (
     Member,
     RoleProvisionHostDisableRequest,
@@ -72,7 +73,7 @@ def enable_project_role_provision_host(
 ) -> dict:
     """A2：CAS 启用（``expected_version`` 不匹配即 409，不静默覆盖）。"""
     _require_human(current)
-    return enable_host_config(
+    result = enable_host_config(
         project_id,
         host_label=body.host_label,
         expected_version=body.expected_version,
@@ -82,6 +83,8 @@ def enable_project_role_provision_host(
         caller=current,
         session=session,
     )
+    ensure_local_runtime_best_effort(session.get_bind(), project_id)
+    return result
 
 
 @router.post("/{project_id}/role-provision-host/disable")
@@ -116,6 +119,7 @@ def create_project_role_request(
     projection, reused = create_request_intent(
         project_id, body, caller=current, session=session
     )
+    ensure_local_runtime_best_effort(session.get_bind(), project_id)
     if reused:
         # 幂等重放：返回**原行**（不重建、不刷新快照），语义上是一次读取。
         return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(projection))
@@ -221,10 +225,12 @@ def resume_project_role_request(
 ) -> dict:
     """A10：failed 或次数耗尽且租约无效时的人工续跑；重置 attempts 并失效旧代。"""
     _require_human(current)
-    return resume_request(
+    result = resume_request(
         project_id,
         request_key,
         expected_revision=body.expected_revision,
         confirm=body.confirm,
         session=session,
     )
+    ensure_local_runtime_best_effort(session.get_bind(), project_id)
+    return result

@@ -1,5 +1,51 @@
 # 开发历史 · TALK
 
+## 2026-12-27 · 多项目本机运行时按需激活与退服全停修复
+
+- **起因**：用户反馈 `memory` 项目已有角色 `neon` 重启后显示「无法确认执行端仍在运行，请先检查服务宿主；确认停止前不能重复启动。」且新增的两个角色 `Helium` / `k3.2f` 一直停在「等待宿主」。只读核查公开接口与进程列表确认：`mind` 项目的 3 个历史角色存在完全一致症状，全机仅主项目 `TALK` 拉起了 `talk_runtime`。根因为启动路径仅预拉单一主项目、角色创建/恢复/删除路由未按需拉起对应项目宿主、且退出服务仅停主项目导致其余项目角色未释放归属。用户确认采用“**按当前项目按需拉起（已拉起忽略、不预拉未用项目）+ 终端 MCP 接入已绑定项目时按需激活 + 退出服务时优雅全停全部已拉起项目**”方案，授权由当前 Antigravity 会话直接开发自测并做独立只读对抗复核；现网保持不动，待修复落地重启 TALK 后自动恢复。
+- **核心改动**：
+  - `server/local_runtime.py`：新增 `bound_runtimes()`（按当前 DB 枚举有效绑定项目）、非变更式 `is_runtime_running()`（优先只读 `health.json`，再查进程内跟踪表，最后在 `_ENSURE_LOCK` 下用模块级 Win32 共享非阻塞 `LockFileEx` / POSIX `LOCK_SH|LOCK_NB` 探测 `launcher.lock`，含 symlink/reparse 防护）、`running_runtime_configs()`（严格校验 `fallback_config` 的 DB 归属，并按 `attached` 先于 `owned` 排序）、`_SPAWNED_PROCS` 并发重复拉起去重、原子写 `bind_local_runtime()`、`ensure_local_runtime_best_effort()`，以及 `wait_for_workspace_runtime_ready()`（支持已就绪快返与启动崩溃早退）。
+  - `server/main.py` 与 `scripts/talk_desktop.py`：取消服务与桌面启动器无条件预拉单一主项目 runtime；`talk_desktop.run()` 通过 `ensure_runtime_binding()` 仅刷新 `.talk/runtime.local.json` 指针而不拉进程。
+  - `server/routes/local_workspaces.py`：新增人类专用幂等激活接口 `POST /api/local/workspaces/{project_id}/activate`；`POST /api/local/workspaces/join` 释放事务锁后按需激活已绑定项目。
+  - `server/routes/role_requests.py`、`server/routes/role_deletions.py`、`server/routes/role_services.py`：新建/恢复角色、启用宿主与发起删除时尽力按需激活项目宿主；`start` / `start-all` 对 `workspace-v1` 角色增加有界短等 `capability.json` 就绪，消除按需拉起首点竞态。
+  - `server/routes/local_shutdown.py` 与 `scripts/talk_runtime.py`：退服分两波先停全部运行中的 `attached` 项目宿主再停 `owned` 宿主与 API（未拉起的空闲项目跳过不阻塞、任一失败保活 API、部分 spawn 失败自动回收子进程）；`TalkRuntime._stop_attached_runtimes()` 补齐 owned-API 模式下同库兄弟项目的有界安全停机，并将 `stop.request` 校验与 `bind_local_runtime()` 收进 `launcher_lock`。
+  - `web/app.js` 与 `web/index.html`：真人登录加载当前项目与切换项目时按需调用 `/activate`（切走不中断原项目；返回 `requested` 时自动短时刷新角色与请求进度，并在回调触发后剔除定时器 ID、在切项/登出/换号时清理定时器；Agent 不触发），更新脚本缓存版本 `?v=20261227-on-demand-runtime`。
+  - `docs/guides/USER_MANUAL.md`：同步多项目按需拉起与退服全停操作说明。
+- **测试、隔离实机 E2E 与独立复核**：
+  - 后端回归：`test_local_runtime` + `test_local_workspaces` + `test_local_shutdown` + `test_talk_desktop` + `test_origin_guard` **115 passed, 102 subtests passed**；`test_role_provision_requests` + `test_role_deletion` + `test_project_startup_runtime` + `test_workspace_diagnostics_api` **106 passed, 1 skipped, 107 subtests passed**；`.venv` 下 `test_role_services`（93 passed）与 `test_workspace_relink_api` + 便携停启 E2E（25 passed）全绿；前端 Node UI 5 套件 **161 pass, 0 fail**。
+  - 独立沙箱 6 阶段实机多进程 E2E（独立源码副本/DB/端口/密钥，用完移入 `D:\agent-trash\`）：验证开机 0 预拉 → `memory` 按需激活并自动冷恢复模拟死归属 `neon` + 领取新角色请求 → 切 `TALK` 保持 `memory` 运行且 `mind` 休眠 → 终端 MCP `join` 激活 `mind` → `/api/local/shutdown` 全 3 项目与 API 优雅退出零残留 → 空闲退服跳过未启动主项目直接退出。
+  - 独立只读对抗复核（`3cd987e1-4018-47ef-aaa3-95d28e336461`）：首审提出 5×P1 + 4×P2 + 2×Minor → 全部集中返修并补全对抗测试后，第 2 轮定向复验 **`APPROVED`**（并收口两条非阻断微调）。
+  - 收取对账：核查现网公开 `GET /api/tasks?workflow_status=submitted` 为 `0` 条。
+- **边界与待人工验收**：未触碰现网 TALK 服务、生产 DB 或私钥；待用户点击页面「退出服务」并重新启动 TALK 后，打开 `memory` 验收 `neon` 自动冷恢复与 `Helium` / `k3.2f` 自动配置完成，以及切换项目按需拉起和退服全停。
+
+## 2026-12-10 · Kimi K3.2 Flash 及两款模型的本机登记
+
+- 本地 `764c649` 在便携初始化和本地新工作区提供 K3.2 Flash，使用 `k3.2-flash` 和 `kimi-code/k3.2-flash`。保留原有选择和下架状态，思考强度继续使用角色官方登录时获得的配置。按用户授权，在本机目录事务内仅新增 Gemini Helium 与 K3.2 Flash，提交后只读回查，原有六条记录保持不变。
+- 隔离 Chrome 已验证 Kimi Code 菜单和 Flash 创建请求，隔离 API 验证角色绑定，Kimi Code 2.0.2 的 `doctor config` 验证示例配置通过。首轮 4 项失败，其中 2 项由测试环境变量覆盖根路径导致，另 2 项在基线 `c7847ff` 复现。补齐测试所需的显式启动请求，增加无请求时不启动及 Flash 别名断言。最终完整重跑 190 项和 35 子测试通过。未使用真实账号发起模型推理。
+- TALK 主服务未运行，未能通过 API 核对待收取任务。用户明确同意本次免独立复核推送，GitHub 默认分支 `main` 从 `c7847ff` 快进到 `764c649`，已核实包含两次模型更新。
+
+## 2026-12-10 · Antigravity 增加 Gemini Helium
+
+- 本机 `agy 1.6.4 models` 实测同时提供 `gemini-helium` 与 `gemini-4-hydrogen`。本地提交 `98d9c7a` 为模型识别、角色创建、宿主和命令生成增加 Helium。便携初始化和新工作区复用登记工具的模型清单，已有 Hydrogen 不迁移。
+- 回归套件 114 项通过，追加升级与命令切换用例后的相关子集 57 项通过，两轮有重叠。独立测试库验证从三款旧模型补登记 Helium、重复登记不变及旧名称保留。隔离 Chrome 展示四款模型并提交 Helium 角色请求，隔离 API 创建角色及四档切换通过。本机 CLI 目录与实际生成的四档参数一致。1.6.4 超出既有适配基线，未发起推理。
+- 本机 TALK 接口不可达，未操作生产数据库或重启服务。尚未独立复核或推送。
+
+## 2026-12-10 · 新工作区运行器与 Antigravity
+
+- 本机版本接口识别到 agy 1.5.17，原共享目录缺少 Antigravity，Memory 的独立启动配置也没有此项。经用户授权，通过管理接口补登记运行器及 Gemini 4 Neon、Carbon、Hydrogen。Memory 配置已备份，仅补充 agy 路径和默认参数，权限保持不变。确认项目空闲后单独正常重启 Memory 后台并核实初始化完成，TALK 主服务未重启。
+- 独立复核任务 #889 的 K2.8 在执行前连续三次报告缺少受管登录凭据，同时提示工作目录未受信任。任务失败，无可收取交付，未产生代码复核结论。用户明确同意本次免复核推送，提交 `c7847ff` 已推送至 GitHub，远端默认分支及 `main` 均已核实。
+- 新工作区首次生成配置时复用便携版的运行器发现逻辑，同一事务内补登记缺少的运行器和模型。保留已有自定义配置、禁用、退役以及模型下架状态。不改写其他工作区的配置。
+- 最初的测试受 Windows 短路径和沙箱内原生探测限制影响。在专用临时目录和正常用户环境复跑，111 项及 81 项子测试通过。打包、版本和桥接另 28 项及 10 项子测试通过。隔离 Chrome 页面实测五项可选，三款模型可见，提交后服务端受理创建请求。另有隔离 API 实测创建角色成功。未在 Memory 创建角色或发起模型调用。
+
+## 2026-12-09 · Codex GPT‑6.2 模型目录与现网登记
+
+- 按用户授权由当前 Codex 会话直接修改。便携版默认目录加入 GPT‑6.2 Astra 和 Sol，保留 GPT‑6.1 Terra。新增已有安装的模型登记入口，并兼容本机 Codex CLI 的预发布版本号。源码基线为 `6bc45c0`。
+- 89 项测试和 5 项子测试通过。隔离 TALK 中的 Astra 任务 #1 与 Sol 任务 #3 均完成真实原生执行、Task Hall 回传和收取。重复入队的隔离任务 #2 在执行前取消。隔离项目目录、登录目录和测试凭据的 ACL 已按阶段核验修正，验证结束后隔离实例正常关闭。
+- 用户确认现网切换后，以本机人类操作员通过模型目录 API 登记两款新模型。生产核对确认 GPT‑6.1 Sol 没有角色绑定或待处理请求，已软下架。现有 `astra` 角色仍绑定 GPT‑6 Astra，该选项保留。两款新模型和 Terra 均可在生产模型目录选择，服务、数据库及存储健康，无待收取任务。
+- 现网跟进发现新建 `6.2 sol` 的模型绑定已保存，原生准备返回 `native_selected_model_unavailable`。现网版本页检测 Codex CLI `0.164.0`。使用空白登录目录对本机两套 CLI 运行同一 `model/list` 探针，`0.164.0` 无 GPT‑6.2，`0.174.0-alpha.17` 返回 Astra 和 Sol。生产受管 CLI 实际路径仍待定向核验，本次诊断未改生产配置或启动状态。
+- 用户随后授权检查和切换受管 CLI。确认宿主实际使用 `0.164.0`。第一次正常停后台后，私有暂存权限检查阻止写入，原配置经哈希核对后已恢复后台与原角色。第二种文件替换在回读发现权限描述符变化后回退原配置内容。随后以文件锁仅更新 `codex.executable` 的字节区段，核对配置和权限并正常重载后台。原 Web API 进程持续在线，Terra 和 K2.8 均恢复就绪。现有 `6.2 sol` 已发起一次原生准备重试，等待用户完成新的官方设备授权。
+- 既有 `astra` 的原地换模涉及受管模型映射与原生配置，仍待确定单独的处理范围。本轮源码变更和自测结果保留在工作区，等待独立复核与 Git 收尾。
+
 ## 2026-12-01 21:38 — 主动模式切片 B：Codex 桌面 App 0-token 脱离后台等待与 `codex queue` 自动唤醒适配
 
 - 起因：在切片 A（`f8846be`，Antigravity 桌面应用主动模式）完成后，用户确认进入切片 B，打开 Codex 桌面 App 新测试对话配合完成唤醒探针与端到端适配，从而覆盖用户的三大日常发起端（DSH 桌面端 + Antigravity 桌面应用 + Codex 桌面 App）。

@@ -87,7 +87,7 @@ class DesktopEntryTests(unittest.TestCase):
         private.unlink()
         self.assertIsNone(desktop.find_runtime_config(home, {}))
 
-    def test_run_passes_runtime_to_api_and_spawns_after_health(self):
+    def test_run_passes_runtime_to_api_without_eager_runtime_spawn(self):
         config = self.home / 'config' / 'runtime.json'
         config.parent.mkdir()
         config.write_text('{}', encoding='utf-8')
@@ -95,59 +95,64 @@ class DesktopEntryTests(unittest.TestCase):
         service = Mock()
         service.start.side_effect = lambda: order.append('start')
         service.wait_healthy.side_effect = lambda url: order.append('healthy')
-        process = Mock()
-        process.poll.return_value = None
-        def spawn(*args, **kwargs):
-            order.append('runtime')
-            return process
         with patch.object(desktop, 'read_server', return_value=('127.0.0.1', 8000)), \
              patch.object(desktop, 'healthy', return_value=False), \
              patch.object(desktop, 'port_available', return_value=True), \
              patch.object(desktop, 'ApiService', return_value=service) as api, \
-             patch.object(desktop.subprocess, 'Popen', side_effect=spawn) as popen, \
+             patch.object(desktop.subprocess, 'Popen') as popen, \
              patch.object(desktop, 'launch_window', side_effect=lambda *args: order.append('window')):
             self.assertEqual(desktop.run(self.home, {}), 0)
-        self.assertEqual(order, ['start', 'healthy', 'runtime', 'window'])
+        self.assertEqual(order, ['start', 'healthy', 'window'])
         self.assertEqual(api.call_args.args[3]['TALK_RUNTIME_CONFIG'], str(config))
-        popen.assert_called_once()
-        self.assertEqual(popen.call_args.args[0], [desktop.sys.executable, '-B', '-X', 'utf8', '-m',
-                         'scripts.talk_runtime', 'serve', '--config', str(config), '--apply', '--attach-api'])
-        self.assertEqual(popen.call_args.kwargs['cwd'], str(self.home))
-        self.assertEqual(popen.call_args.kwargs['stdin'], desktop.subprocess.DEVNULL)
-        self.assertEqual(popen.call_args.kwargs['stdout'], desktop.subprocess.DEVNULL)
-        self.assertEqual(popen.call_args.kwargs['stderr'], desktop.subprocess.DEVNULL)
-        self.assertEqual(popen.call_args.kwargs['creationflags'],
-                         getattr(desktop.subprocess, 'DETACHED_PROCESS', 0) | getattr(desktop.subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
+        popen.assert_not_called()
 
-    def test_no_runtime_config_keeps_window_and_does_not_spawn(self):
+    def test_attach_mode_keeps_window_and_does_not_eagerly_spawn_runtime(self):
+        config = self.home / 'runtime.json'
+        config.write_text('{}', encoding='utf-8')
         with patch.object(desktop, 'read_server', return_value=('127.0.0.1', 8000)), \
              patch.object(desktop, 'healthy', return_value=True), \
              patch.object(desktop, 'port_available', return_value=True), \
-             patch.object(desktop, 'find_runtime_config', return_value=None), \
              patch.object(desktop.subprocess, 'Popen') as popen, \
              patch.object(desktop, 'launch_window') as window:
-            self.assertEqual(desktop.run(self.home, {}), 0)
+            self.assertEqual(desktop.run(self.home, {'TALK_RUNTIME_CONFIG': str(config)}), 0)
         popen.assert_not_called()
         window.assert_called_once()
-        self.assertIn('未找到 runtime 配置，角色不会自动启动。',
-                      (self.home / 'logs/launcher/runtime-launcher.log').read_text(encoding='utf-8'))
 
-    def test_runtime_failure_does_not_block_attached_window(self):
+    def test_start_runtime_helper_handles_missing_and_failures(self):
         config = self.home / 'runtime.json'
         config.write_text('{}', encoding='utf-8')
+        desktop.start_runtime(self.home, None, {})
         for failure in (OSError('failure'), Mock(poll=Mock(return_value=1))):
             with self.subTest(failure=failure), \
-                 patch.object(desktop, 'read_server', return_value=('127.0.0.1', 8000)), \
-                 patch.object(desktop, 'healthy', return_value=True), \
-                 patch.object(desktop, 'port_available', return_value=True), \
-                 patch.object(desktop.subprocess, 'Popen', side_effect=[failure]) as popen, \
-                 patch.object(desktop, 'launch_window') as window:
-                self.assertEqual(desktop.run(self.home, {'TALK_RUNTIME_CONFIG': str(config)}), 0)
+                 patch.object(desktop.subprocess, 'Popen', side_effect=[failure]) as popen:
+                desktop.start_runtime(self.home, config, {})
                 popen.assert_called_once()
-                window.assert_called_once()
         log = (self.home / 'logs/launcher/runtime-launcher.log').read_text(encoding='utf-8')
+        self.assertIn('未找到 runtime 配置，角色不会自动启动。', log)
         self.assertIn('runtime 启动异常；角色不会自动启动。', log)
-        self.assertIn('runtime 启动异常；角色不会自动启动。', log)
+        self.assertIn('runtime 启动失败（退出码 1），角色不会自动启动。', log)
+
+    def test_ensure_runtime_binding_refreshes_pointer_without_spawning(self):
+        import json as _json
+        import sys as _sys
+        project = self.home / 'proj'
+        project.mkdir()
+        (self.home / 'config.toml').write_text('[storage]\ndb_path = "data/talk.db"\n', encoding='utf-8')
+        cfg = self.home / 'config' / 'runtime.json'
+        cfg.parent.mkdir()
+        cfg.write_text(_json.dumps({
+            'schema': 'talk-runtime-config-1', 'version': 1, 'project_id': 'prj_desk',
+            'project_root': str(project), 'base_url': 'http://127.0.0.1:8000',
+            'operator_key_file': str(self.home / 'op.key'), 'key_root': str(self.home / 'keys'),
+            'state_dir': str(self.home / 'state'), 'api_argv': [_sys.executable, '{control_file}'],
+            'hosts': [],
+        }), encoding='utf-8')
+        with patch.object(desktop.subprocess, 'Popen') as popen:
+            self.assertTrue(desktop.ensure_runtime_binding(self.home, cfg))
+        popen.assert_not_called()
+        pointer = _json.loads((project / '.talk' / 'runtime.local.json').read_text(encoding='utf-8'))
+        self.assertEqual(pointer['database_file'], str((self.home / 'data' / 'talk.db').resolve()))
+        self.assertEqual(pointer['config_file'], str(cfg.resolve()))
 
     def test_service_stop_uses_control_file_then_clears_it(self):
         service = desktop.ApiService(self.home, '127.0.0.1', 8000, {})

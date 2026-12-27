@@ -670,3 +670,264 @@ class ProjectBindingTests(unittest.TestCase):
             env = manager.child_environment("p1", "agent:fixture")
             self.assertEqual(env["PYTHONPATH"], str(talk_runtime.ROOT))
             self.assertNotIn("TALK_TEST_SECRET_SENTINEL", env)
+
+
+class MultiProjectRuntimeLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        from sqlalchemy import text
+        self.temp = tempfile.TemporaryDirectory(prefix="multi-runtime-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.db_path = (self.root / "talk.db").resolve()
+        self.engine = create_engine("sqlite:///" + self.db_path.as_posix())
+        self.addCleanup(self.engine.dispose)
+        with self.engine.begin() as connection:
+            connection.execute(text("CREATE TABLE projects (project_id TEXT PRIMARY KEY, project_root_path TEXT)"))
+
+    def _make_bound_project(self, project_id, *, database_file=None):
+        from sqlalchemy import text
+        proj_root = self.root / project_id
+        proj_root.mkdir(parents=True, exist_ok=True)
+        cfg_path = (self.root / "runtimes" / f"{project_id}.json").resolve()
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        state_dir = (self.root / "states" / project_id).resolve()
+        cfg = {
+            "schema": "talk-runtime-config-1",
+            "version": 1,
+            "project_id": project_id,
+            "project_root": str(proj_root.resolve()),
+            "base_url": "http://127.0.0.1:1",
+            "operator_key_file": str((self.root / "operator.key").resolve()),
+            "key_root": str((self.root / "keys" / project_id).resolve()),
+            "state_dir": str(state_dir),
+            "api_argv": [sys.executable, "{control_file}"],
+            "hosts": [],
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        pointer = proj_root / ".talk" / "runtime.local.json"
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(json.dumps({
+            "schema": "talk-local-runtime-1",
+            "database_file": str((database_file or self.db_path).resolve()),
+            "config_file": str(cfg_path),
+        }), encoding="utf-8")
+        with self.engine.begin() as connection:
+            connection.execute(text("INSERT INTO projects VALUES (:p, :r)"),
+                               {"p": project_id, "r": str(proj_root.resolve())})
+        return cfg_path, cfg
+
+    def test_bound_runtimes_enumerates_valid_projects_and_skips_other_db(self):
+        cfg_a, _ = self._make_bound_project("prj_a")
+        cfg_b, _ = self._make_bound_project("prj_b")
+        self._make_bound_project("prj_other_db", database_file=self.root / "other.db")
+        with patch.object(local, "POINTER", self.root / "absent-pointer.json"):
+            found = local.bound_runtimes(self.engine)
+        self.assertEqual([p for p, _ in found], [cfg_a, cfg_b])
+
+    def test_is_runtime_running_and_running_runtime_configs_are_non_mutating(self):
+        from scripts import talk_runtime
+        cfg_a, conf_a = self._make_bound_project("prj_a")
+        cfg_b, conf_b = self._make_bound_project("prj_b")
+        # Never creates state_dir during read-only check.
+        self.assertFalse(local.is_runtime_running(conf_a))
+        self.assertFalse(Path(conf_a["state_dir"]).exists())
+        private_a = Path(conf_a["state_dir"]) / "runtime"
+        private_a.mkdir(parents=True)
+        # Stopped health with unlocked lock is not running.
+        (private_a / "health.json").write_text(json.dumps({
+            "project_id": "prj_a", "pid": os.getpid(), "state": "stopped",
+            "seen_at": datetime.now(timezone.utc).isoformat(),
+        }), encoding="utf-8")
+        self.assertFalse(local.is_runtime_running(conf_a))
+        # Holding launcher_lock marks prj_a running while prj_b remains idle.
+        with patch.object(local, "POINTER", self.root / "absent-pointer.json"), \
+             talk_runtime.launcher_lock(private_a):
+            self.assertTrue(local.is_runtime_running(conf_a))
+            self.assertFalse(local.is_runtime_running(conf_b))
+            self.assertEqual(local.running_runtime_configs(self.engine, fallback_config=str(cfg_a)), [str(cfg_a)])
+        self.assertFalse(local.is_runtime_running(conf_a))
+        # Fallback env config that is not running is skipped cleanly.
+        with patch.object(local, "POINTER", self.root / "absent-pointer.json"):
+            self.assertEqual(local.running_runtime_configs(self.engine, fallback_config=str(cfg_b)), [])
+
+    def test_wait_for_workspace_runtime_ready_waits_for_async_capability(self):
+        import threading
+        cfg_a, conf_a = self._make_bound_project("prj_a")
+        private_a = Path(conf_a["state_dir"]) / "runtime"
+        private_a.mkdir(parents=True)
+        cap_file = private_a / "capability.json"
+        capability = {
+            "schema": "talk-runtime-capability-1",
+            "runtime_protocol": "talk-runtime-1",
+            "manager_protocol": "talk-manager-1",
+            "supported_layouts": ["workspace-v1"],
+            "pid": os.getpid(),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "written_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        def publish_later():
+            time.sleep(0.2)
+            cap_file.write_text(json.dumps(capability), encoding="utf-8")
+
+        worker = threading.Thread(target=publish_later, daemon=True)
+        worker.start()
+        with patch.object(local, "ensure_local_runtime", return_value="requested"):
+            state = local.require_local_runtime(self.engine, "prj_a", wait_ready_seconds=3.0)
+        worker.join(timeout=2.0)
+        self.assertEqual(state, "requested")
+        self.assertEqual(local.workspace_runtime_capability(self.engine, "prj_a"), capability)
+        # Unbound project returns immediately without waiting.
+        t0 = time.monotonic()
+        self.assertFalse(local.wait_for_workspace_runtime_ready(self.engine, "prj_missing", timeout_seconds=3.0))
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_running_runtime_configs_rejects_cross_db_fallback_and_memory_db(self):
+        from scripts import talk_runtime
+        other_db = (self.root / "other.db").resolve()
+        cfg_other, conf_other = self._make_bound_project("prj_other", database_file=other_db)
+        private_other = Path(conf_other["state_dir"]) / "runtime"
+        private_other.mkdir(parents=True)
+        with patch.object(local, "POINTER", self.root / "absent-pointer.json"), \
+             talk_runtime.launcher_lock(private_other):
+            self.assertTrue(local.is_runtime_running(conf_other))
+            # Cross-DB fallback config MUST be rejected fail-closed.
+            self.assertEqual(local.running_runtime_configs(self.engine, fallback_config=str(cfg_other)), [])
+            mem_engine = create_engine("sqlite:///:memory:")
+            try:
+                self.assertEqual(local.running_runtime_configs(mem_engine, fallback_config=str(cfg_other)), [])
+            finally:
+                mem_engine.dispose()
+
+    def test_is_runtime_running_handles_readonly_lock_and_live_health_without_mutation(self):
+        import stat
+        cfg_a, conf_a = self._make_bound_project("prj_a")
+        private_a = Path(conf_a["state_dir"]) / "runtime"
+        private_a.mkdir(parents=True)
+        lock_file = private_a / "launcher.lock"
+        lock_file.write_bytes(b"0")
+        os.chmod(lock_file, stat.S_IREAD)
+        try:
+            # Read-only unlocked lockfile on an idle runtime must NOT falsely return True.
+            self.assertFalse(local.is_runtime_running(conf_a))
+        finally:
+            os.chmod(lock_file, stat.S_IREAD | stat.S_IWRITE)
+        # Missing lockfile returns False cleanly.
+        lock_file.unlink()
+        self.assertFalse(local.is_runtime_running(conf_a))
+        # Live health.json returns True via pure read-only check without touching launcher.lock.
+        (private_a / "health.json").write_text(json.dumps({
+            "project_id": "prj_a", "pid": os.getpid(), "state": "running",
+            "seen_at": datetime.now(timezone.utc).isoformat(),
+        }), encoding="utf-8")
+        with patch.object(local, "_lock_file_is_held", side_effect=AssertionError("should not probe lock")):
+            self.assertTrue(local.is_runtime_running(conf_a))
+
+    def test_ensure_local_runtime_deduplicates_inflight_spawn_and_wait_aborts_on_crash(self):
+        cfg_a, conf_a = self._make_bound_project("prj_a")
+        key = os.path.normcase(str(cfg_a.resolve()))
+        alive = [True]
+
+        class StubProc:
+            def poll(self):
+                return None if alive[0] else 1
+
+        stub = StubProc()
+        self.addCleanup(lambda: local._SPAWNED_PROCS.pop(key, None))
+        with patch.object(local, "POINTER", self.root / "absent-pointer.json"), \
+             patch("scripts.role_service_host.ensure_private_dir", side_effect=lambda p: (p.mkdir(parents=True, exist_ok=True), p)[1]), \
+             patch.object(local.subprocess, "Popen", return_value=stub) as popen:
+            self.assertEqual(local.ensure_local_runtime(self.engine, "prj_a"), "requested")
+            # Second concurrent/rapid call before child acquires launcher.lock is deduplicated.
+            self.assertEqual(local.ensure_local_runtime(self.engine, "prj_a"), "already_running")
+            self.assertEqual(popen.call_count, 1)
+            # Once child exits immediately, wait_for_workspace_runtime_ready aborts early (well under timeout).
+            alive[0] = False
+            t0 = time.monotonic()
+            self.assertFalse(local.wait_for_workspace_runtime_ready(self.engine, "prj_a", timeout_seconds=5.0, poll_interval=0.05))
+            self.assertLess(time.monotonic() - t0, 1.0)
+            # After crash exit, a subsequent ensure re-spawns cleanly.
+            alive[0] = True
+            self.assertEqual(local.ensure_local_runtime(self.engine, "prj_a"), "requested")
+            self.assertEqual(popen.call_count, 2)
+
+    def test_talk_runtime_stop_attached_runtimes_matrix(self):
+        from types import SimpleNamespace
+        from scripts import talk_runtime
+        cfg_main, conf_main = self._make_bound_project("prj_main")
+        conf_main["base_url"] = "http://127.0.0.1:8123"
+        cfg_main.write_text(json.dumps(conf_main), encoding="utf-8")
+
+        cfg_sib, conf_sib = self._make_bound_project("prj_sib")
+        conf_sib["base_url"] = "http://localhost:8123"  # Loopback spelling equivalence
+        cfg_sib.write_text(json.dumps(conf_sib), encoding="utf-8")
+
+        cfg_other_db, conf_other_db = self._make_bound_project("prj_other_db", database_file=self.root / "other.db")
+        conf_other_db["base_url"] = "http://127.0.0.1:8123"
+        cfg_other_db.write_text(json.dumps(conf_other_db), encoding="utf-8")
+
+        cfg_shared_state, conf_shared_state = self._make_bound_project("prj_shared")
+        conf_shared_state["base_url"] = "http://127.0.0.1:8123"
+        conf_shared_state["state_dir"] = conf_main["state_dir"]
+        cfg_shared_state.write_text(json.dumps(conf_shared_state), encoding="utf-8")
+
+        projects_payload = [
+            {"project_id": "prj_main", "project_root_path": conf_main["project_root"]},
+            {"project_id": "prj_sib", "project_root_path": conf_sib["project_root"]},
+            {"project_id": "prj_other_db", "project_root_path": conf_other_db["project_root"]},
+            {"project_id": "prj_shared", "project_root_path": conf_shared_state["project_root"]},
+        ]
+
+        # 1) self.api is None -> no-op.
+        rt = talk_runtime.TalkRuntime(conf_main, client=unittest.mock.Mock(), config_path=cfg_main)
+        rt.api = None
+        rt._stop_attached_runtimes()
+        rt.client.request.assert_not_called()
+
+        # 2) GET /api/projects failure while API is alive -> fails closed (keeps API up).
+        rt.api = SimpleNamespace(poll=lambda: None)
+        rt.client.request.side_effect = RuntimeError("transient")
+        with self.assertRaisesRegex(talk_runtime.RuntimeErrorCode, "runtime_attached_stop_failed"):
+            rt._stop_attached_runtimes()
+
+        # 3) Happy path: only running same-DB sibling with distinct state_dir is stopped.
+        rt.client.request.side_effect = None
+        rt.client.request.return_value = projects_payload
+        private_sib = Path(conf_sib["state_dir"]) / "runtime"
+        private_sib.mkdir(parents=True)
+        private_other = Path(conf_other_db["state_dir"]) / "runtime"
+        private_other.mkdir(parents=True)
+        spawned_cfgs = []
+
+        class DoneProc:
+            def __init__(self, rc=0):
+                self.returncode = rc
+            def poll(self):
+                return self.returncode
+            def wait(self, timeout=None):
+                return self.returncode
+
+        def fake_popen(argv, **kwargs):
+            spawned_cfgs.append(argv[argv.index("--config") + 1])
+            self.assertIn("--wait-seconds", argv)
+            return DoneProc(0)
+
+        with talk_runtime.launcher_lock(private_sib), \
+             talk_runtime.launcher_lock(private_other), \
+             patch.object(talk_runtime.subprocess, "Popen", side_effect=fake_popen):
+            rt._stop_attached_runtimes()
+        self.assertEqual(spawned_cfgs, [str(cfg_sib)])
+
+        # 4) Sibling stop non-zero exit raises runtime_attached_stop_failed.
+        with talk_runtime.launcher_lock(private_sib), \
+             patch.object(talk_runtime.subprocess, "Popen", return_value=DoneProc(1)):
+            with self.assertRaisesRegex(talk_runtime.RuntimeErrorCode, "runtime_attached_stop_failed"):
+                rt._stop_attached_runtimes()
+
+        # 5) Fail-closed when own_db cannot be resolved.
+        (Path(conf_main["project_root"]) / ".talk" / "runtime.local.json").unlink()
+        with talk_runtime.launcher_lock(private_sib), \
+             patch.dict(os.environ, {"TALK_CONFIG": str(self.root / "missing.toml")}), \
+             patch.object(talk_runtime.subprocess, "Popen") as popen_fail_closed:
+            rt._stop_attached_runtimes()
+        popen_fail_closed.assert_not_called()

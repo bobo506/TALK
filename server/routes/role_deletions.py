@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlmodel import Session
 from server.auth import get_current_member
 from server.db import get_session
+from server.local_runtime import ensure_local_runtime_best_effort
 from server.models import Member
 from server import role_deletions as d
 
@@ -30,7 +31,9 @@ class ReportBody(ClaimBody):
 @router.post("/{project_id}/roles/{member_id}/delete")
 def delete_role(project_id: str, member_id: str, body: DeleteBody,
                 current: Member = Depends(get_current_member), session: Session = Depends(get_session)):
-    return d.request_delete(project_id, member_id, body.confirm_member_id, current, session)
+    result = d.request_delete(project_id, member_id, body.confirm_member_id, current, session)
+    ensure_local_runtime_best_effort(session.get_bind(), project_id)
+    return result
 
 
 @router.get("/{project_id}/roles/{member_id}/deletion")

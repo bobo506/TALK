@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from datetime import datetime
 
@@ -17,21 +19,83 @@ POINTER = ROOT / ".talk/runtime.local.json"
 logger = logging.getLogger(__name__)
 
 RUNTIME_MANAGER_PROTOCOLS = {"talk-runtime-1": "talk-manager-1"}
+_ENSURE_LOCK = threading.Lock()
+_SPAWNED_PROCS = {}
+DEFAULT_WORKSPACE_READY_WAIT_SECONDS = 8.0
+
+if os.name == "nt":
+    import ctypes as _ctypes
+    from ctypes import wintypes as _wintypes
+
+    class _Win32Overlapped(_ctypes.Structure):
+        _fields_ = [
+            ("Internal", _ctypes.c_void_p),
+            ("InternalHigh", _ctypes.c_void_p),
+            ("Offset", _wintypes.DWORD),
+            ("OffsetHigh", _wintypes.DWORD),
+            ("hEvent", _wintypes.HANDLE),
+        ]
+
+    _WIN32_KERNEL32 = _ctypes.WinDLL("kernel32", use_last_error=True)
+    _WIN32_KERNEL32.CreateFileW.argtypes = (
+        _wintypes.LPCWSTR, _wintypes.DWORD, _wintypes.DWORD, _ctypes.c_void_p,
+        _wintypes.DWORD, _wintypes.DWORD, _wintypes.HANDLE,
+    )
+    _WIN32_KERNEL32.CreateFileW.restype = _wintypes.HANDLE
+    _WIN32_KERNEL32.LockFileEx.argtypes = (
+        _wintypes.HANDLE, _wintypes.DWORD, _wintypes.DWORD,
+        _wintypes.DWORD, _wintypes.DWORD, _ctypes.POINTER(_Win32Overlapped),
+    )
+    _WIN32_KERNEL32.LockFileEx.restype = _wintypes.BOOL
+    _WIN32_KERNEL32.UnlockFileEx.argtypes = (
+        _wintypes.HANDLE, _wintypes.DWORD, _wintypes.DWORD,
+        _wintypes.DWORD, _ctypes.POINTER(_Win32Overlapped),
+    )
+    _WIN32_KERNEL32.UnlockFileEx.restype = _wintypes.BOOL
+    _WIN32_KERNEL32.CloseHandle.argtypes = (_wintypes.HANDLE,)
+    _WIN32_KERNEL32.CloseHandle.restype = _wintypes.BOOL
+    _WIN32_INVALID_HANDLE = _ctypes.c_void_p(-1).value
 
 
-def bind_local_runtime(config_file, config):
+def _is_reparse_or_symlink(path: Path) -> bool:
+    import stat as _stat
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if _stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    return bool(attrs & 0x400)
+
+
+def bind_local_runtime(config_file, config, *, config_path=None, home_dir=None):
     """显式运行统一入口时记住本机绑定；仅存清单路径，不复制任何凭据。"""
     import tomllib
-    config_path = Path(os.environ.get("TALK_CONFIG") or ROOT / "config.toml")
-    with config_path.open("rb") as stream:
+    cfg_path = Path(config_path) if config_path is not None else Path(os.environ.get("TALK_CONFIG") or ROOT / "config.toml")
+    with cfg_path.open("rb") as stream:
         database = tomllib.load(stream)["storage"]["db_path"]
     database = Path(database)
     if not database.is_absolute():
-        database = Path(os.environ.get("TALK_HOME") or ROOT) / database
+        base_home = Path(home_dir) if home_dir is not None else Path(os.environ.get("TALK_HOME") or ROOT)
+        database = base_home / database
     pointer = Path(config["project_root"]).resolve() / ".talk" / "runtime.local.json"
     pointer.parent.mkdir(parents=True, exist_ok=True)
-    pointer.write_text(json.dumps({"schema":"talk-local-runtime-1", "database_file":str(database.resolve()),
-                                  "config_file":str(Path(config_file).resolve())}), encoding="utf-8")
+    payload = json.dumps({
+        "schema": "talk-local-runtime-1",
+        "database_file": str(database.resolve()),
+        "config_file": str(Path(config_file).resolve()),
+    })
+    tmp = pointer.parent / f".runtime.local.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, pointer)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def configured_runtime(engine, project_id=None):
@@ -111,15 +175,13 @@ def _capability_pid_alive(pid):
         return False
 
 
-def workspace_runtime_capability(engine, project_id=None):
-    """Return validated local runtime evidence, or None with a safe diagnostic."""
-    reason = "runtime_binding_unavailable"
+def _read_valid_capability(state_dir: Path):
+    """Read and validate capability.json from a known state_dir without DB lookups."""
+    reason = "capability_unreadable"
     try:
-        bound = configured_runtime(engine, project_id)
-        if bound is None:
+        path = Path(state_dir) / "runtime" / "capability.json"
+        if _is_reparse_or_symlink(path):
             raise ValueError
-        reason = "capability_unreadable"
-        path = Path(bound[1]["state_dir"]) / "runtime" / "capability.json"
         value = json.loads(path.read_text(encoding="utf-8"))
         reason = "capability_invalid_schema"
         if not isinstance(value, dict) or value.get("schema") != "talk-runtime-capability-1":
@@ -150,35 +212,333 @@ def workspace_runtime_capability(engine, project_id=None):
         return None
 
 
+def workspace_runtime_capability(engine, project_id=None):
+    """Return validated local runtime evidence, or None with a safe diagnostic."""
+    try:
+        bound = configured_runtime(engine, project_id)
+        if bound is None:
+            logger.debug("workspace runtime capability rejected: runtime_binding_unavailable")
+            return None
+        return _read_valid_capability(Path(bound[1]["state_dir"]))
+    except Exception:
+        logger.debug("workspace runtime capability rejected: runtime_binding_unavailable")
+        return None
+
+
+def bound_runtimes(engine):
+    """Return deduplicated valid (config_path, config) pairs bound to this database."""
+    found = []
+    seen = set()
+
+    def record(entry):
+        if entry is None:
+            return
+        path, config = entry
+        try:
+            resolved = Path(path).resolve()
+        except (OSError, ValueError):
+            return
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            return
+        seen.add(key)
+        found.append((resolved, config))
+
+    try:
+        from sqlalchemy import text
+        with engine.connect() as connection:
+            project_ids = [row[0] for row in connection.execute(
+                text("SELECT project_id FROM projects ORDER BY project_id")
+            ).fetchall() if isinstance(row[0], str) and row[0]]
+    except Exception:
+        project_ids = []
+    for project_id in project_ids:
+        record(configured_runtime(engine, project_id))
+    try:
+        record(configured_runtime(engine))
+    except Exception:
+        pass
+    return found
+
+
+def _lock_file_is_held(lock_file: Path) -> bool:
+    """Shared non-blocking probe of launcher.lock without mutating or excluding starters."""
+    if not lock_file.is_file() or _is_reparse_or_symlink(lock_file):
+        return False
+    if os.name == "nt":
+        # GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, OPEN_EXISTING
+        handle = _WIN32_KERNEL32.CreateFileW(str(lock_file), 0x80000000, 0x00000003, None, 3, 0x80, None)
+        if handle == _WIN32_INVALID_HANDLE or not handle:
+            err = _ctypes.get_last_error()
+            return err in (32, 33)  # ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+        try:
+            ov = _Win32Overlapped()
+            # Shared non-blocking lock: LOCKFILE_FAIL_IMMEDIATELY (0x1) without EXCLUSIVE (0x2).
+            if not _WIN32_KERNEL32.LockFileEx(handle, 0x1, 0, 1, 0, _ctypes.byref(ov)):
+                return _ctypes.get_last_error() == 33
+            _WIN32_KERNEL32.UnlockFileEx(handle, 0, 1, 0, _ctypes.byref(ov))
+            return False
+        finally:
+            _WIN32_KERNEL32.CloseHandle(handle)
+    try:
+        handle = lock_file.open("rb")
+    except OSError:
+        return False
+    try:
+        import fcntl
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            import errno
+            return exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        handle.close()
+
+
+def _tracked_spawn_alive_for_state(state_dir: Path) -> bool:
+    try:
+        target = os.path.normcase(str(state_dir.resolve()))
+    except (OSError, ValueError):
+        return False
+    with _ENSURE_LOCK:
+        dead = []
+        alive = False
+        for key, (proc, proc_state_dir) in _SPAWNED_PROCS.items():
+            try:
+                is_running = proc.poll() is None
+            except Exception:
+                is_running = False
+            if not is_running:
+                dead.append(key)
+            elif proc_state_dir == target:
+                alive = True
+        for key in dead:
+            _SPAWNED_PROCS.pop(key, None)
+        return alive
+
+
+def is_runtime_running(config):
+    """Non-mutating probe for whether a bound talk_runtime process is currently active."""
+    if not isinstance(config, dict):
+        return False
+    state_dir_raw = config.get("state_dir")
+    if not isinstance(state_dir_raw, str) or not state_dir_raw or not Path(state_dir_raw).is_absolute():
+        return False
+    state_dir = Path(state_dir_raw)
+    private = state_dir / "runtime"
+    if not private.is_dir() or _is_reparse_or_symlink(private):
+        return False
+    # 1) Pure read-only health check first so active runtimes never touch launcher.lock.
+    health_file = private / "health.json"
+    if health_file.is_file() and not _is_reparse_or_symlink(health_file):
+        try:
+            health = json.loads(health_file.read_text(encoding="utf-8"))
+            from scripts.role_service_recovery import recorded_process_state
+            pid = health.get("pid") if isinstance(health, dict) else None
+            if (isinstance(health, dict)
+                    and health.get("project_id") == config.get("project_id")
+                    and health.get("state") != "stopped"
+                    and type(pid) is int and pid > 0
+                    and recorded_process_state(pid, health.get("seen_at")) == "present"):
+                return True
+        except Exception:
+            pass
+    # 2) In-process newly spawned child before its first health write.
+    if _tracked_spawn_alive_for_state(state_dir):
+        return True
+    # 3) Shared non-blocking lock probe guarded against in-process spawn races.
+    with _ENSURE_LOCK:
+        return _lock_file_is_held(private / "launcher.lock")
+
+
+def runtime_api_mode(config) -> str | None:
+    """Read reported api_mode ('owned' or 'external') from health.json without mutating."""
+    if not isinstance(config, dict):
+        return None
+    state_dir = config.get("state_dir")
+    if not isinstance(state_dir, str) or not state_dir or not Path(state_dir).is_absolute():
+        return None
+    health_file = Path(state_dir) / "runtime" / "health.json"
+    if not health_file.is_file() or _is_reparse_or_symlink(health_file):
+        return None
+    try:
+        health = json.loads(health_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    mode = health.get("api_mode") if isinstance(health, dict) else None
+    return mode if mode in ("owned", "external") else None
+
+
+def _fallback_matches_engine_db(engine, candidate: Path, cfg: dict) -> bool:
+    """Fail-closed DB ownership check before stopping TALK_RUNTIME_CONFIG."""
+    database = getattr(getattr(engine, "url", None), "database", None)
+    if not database or database == ":memory:":
+        return False
+    try:
+        expected_db = Path(database).resolve()
+        project_root = Path(cfg["project_root"]).resolve()
+        pointer_path = project_root / ".talk" / "runtime.local.json"
+        if not pointer_path.is_file() or _is_reparse_or_symlink(pointer_path):
+            return False
+        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+        if (not isinstance(pointer, dict) or pointer.get("schema") != "talk-local-runtime-1"
+                or not isinstance(pointer.get("database_file"), str)
+                or not Path(pointer["database_file"]).is_absolute()
+                or not isinstance(pointer.get("config_file"), str)
+                or not Path(pointer["config_file"]).is_absolute()):
+            return False
+        return (Path(pointer["database_file"]).resolve() == expected_db
+                and Path(pointer["config_file"]).resolve() == candidate.resolve())
+    except Exception:
+        return False
+
+
+def running_runtime_configs(engine, fallback_config=None):
+    """List resolved config paths for all currently running local runtimes bound to this DB.
+
+    Attached (external-API) runtimes are ordered before owned-API runtimes so
+    callers stop siblings before any runtime that owns talk_api.
+    """
+    attached = []
+    owned = []
+    seen = set()
+
+    def add_if_running(path, config):
+        try:
+            resolved = Path(path).resolve()
+            key = os.path.normcase(str(resolved))
+        except (OSError, ValueError):
+            return
+        if key in seen:
+            return
+        if is_runtime_running(config):
+            seen.add(key)
+            if runtime_api_mode(config) == "owned":
+                owned.append(str(resolved))
+            else:
+                attached.append(str(resolved))
+
+    for path, config in bound_runtimes(engine):
+        add_if_running(path, config)
+    if isinstance(fallback_config, str) and fallback_config.strip():
+        candidate = Path(fallback_config.strip())
+        if candidate.is_absolute() and candidate.is_file():
+            try:
+                from scripts.talk_runtime import load_config
+                cfg = load_config(candidate)
+            except Exception:
+                cfg = None
+            if cfg is not None and _fallback_matches_engine_db(engine, candidate, cfg):
+                add_if_running(candidate, cfg)
+    return attached + owned
+
+
 def ensure_local_runtime(engine, project_id=None):
     bound = configured_runtime(engine, project_id)
     if bound is None:
         return "disabled"
     path, config = bound
+    resolved_path = Path(path).resolve()
+    key = os.path.normcase(str(resolved_path))
+    state_dir_key = os.path.normcase(str(Path(config["state_dir"]).resolve()))
     from scripts.talk_runtime import launcher_lock, RuntimeErrorCode
     from scripts.role_service_host import ensure_private_dir, _hidden_startupinfo
-    private = ensure_private_dir(Path(config["state_dir"]) / "runtime")
-    try:
-        with launcher_lock(private):
-            pass
-    except RuntimeErrorCode:
-        return "already_running"
-    command = [sys.executable, "-B", "-X", "utf8", "-m", "scripts.talk_runtime",
-               "serve", "--config", str(path), "--apply", "--attach-api"]
-    # 启动于真实API进程，不依赖当前聊天的工具进程；不接管已有API或角色PID。
-    # DETACHED_PROCESS会令venv包装器的解释器另开可见控制台；NO_WINDOW让整条子链继承无控制台。
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    with (private/"launcher.out").open("ab") as out, (private/"launcher.err").open("ab") as err:
-        subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                         **({"creationflags": flags, "startupinfo": _hidden_startupinfo()} if os.name == "nt" else {"start_new_session": True}))
+    with _ENSURE_LOCK:
+        prior = _SPAWNED_PROCS.get(key)
+        if prior is not None:
+            proc, _ = prior
+            try:
+                still_alive = proc.poll() is None
+            except Exception:
+                still_alive = False
+            if still_alive:
+                return "already_running"
+            _SPAWNED_PROCS.pop(key, None)
+        private = ensure_private_dir(Path(config["state_dir"]) / "runtime")
+        try:
+            with launcher_lock(private):
+                pass
+        except RuntimeErrorCode:
+            return "already_running"
+        command = [sys.executable, "-B", "-X", "utf8", "-m", "scripts.talk_runtime",
+                   "serve", "--config", str(resolved_path), "--apply", "--attach-api"]
+        # 启动于真实API进程，不依赖当前聊天的工具进程；不接管已有API或角色PID。
+        # DETACHED_PROCESS会令venv包装器的解释器另开可见控制台；NO_WINDOW让整条子链继承无控制台。
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        with (private/"launcher.out").open("ab") as out, (private/"launcher.err").open("ab") as err:
+            proc = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    **({"creationflags": flags, "startupinfo": _hidden_startupinfo()} if os.name == "nt" else {"start_new_session": True}))
+        if proc is not None and callable(getattr(proc, "poll", None)):
+            try:
+                if proc.poll() is None:
+                    _SPAWNED_PROCS[key] = (proc, state_dir_key)
+            except Exception:
+                pass
     return "requested"
 
 
-def require_local_runtime(engine, project_id=None):
+def ensure_local_runtime_best_effort(engine, project_id):
+    """Best-effort on-demand activation; never fails a committed write or leaks paths."""
     try:
         return ensure_local_runtime(engine, project_id)
     except Exception as exc:
+        logger.warning("Local runtime activation unavailable: %s", type(exc).__name__)
+        return "unavailable"
+
+
+def wait_for_workspace_runtime_ready(engine, project_id, *, timeout_seconds=DEFAULT_WORKSPACE_READY_WAIT_SECONDS, poll_interval=0.15):
+    """Wait briefly for a freshly spawned workspace runtime to publish capability.json."""
+    bound = configured_runtime(engine, project_id)
+    if bound is None:
+        return False
+    cfg_path, config = bound
+    state_dir = Path(config["state_dir"])
+    if _read_valid_capability(state_dir) is not None:
+        return True
+    if timeout_seconds <= 0:
+        return False
+    cfg_key = os.path.normcase(str(Path(cfg_path).resolve()))
+    health_file = state_dir / "runtime" / "health.json"
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval, remaining))
+        if _read_valid_capability(state_dir) is not None:
+            return True
+        # Abort early if the freshly spawned runtime already exited or reported startup_failed.
+        with _ENSURE_LOCK:
+            entry = _SPAWNED_PROCS.get(cfg_key)
+        if entry is not None:
+            proc, _ = entry
+            try:
+                if proc.poll() is not None and not is_runtime_running(config):
+                    return False
+            except Exception:
+                pass
+        if health_file.is_file() and not _is_reparse_or_symlink(health_file):
+            try:
+                health = json.loads(health_file.read_text(encoding="utf-8"))
+                if isinstance(health, dict) and health.get("state") == "startup_failed":
+                    return False
+            except (OSError, ValueError):
+                pass
+
+
+def require_local_runtime(engine, project_id=None, *, wait_ready_seconds=0.0):
+    try:
+        state = ensure_local_runtime(engine, project_id)
+    except Exception as exc:
         raise HTTPException(503, "local_runtime_unavailable") from exc
+    if wait_ready_seconds > 0 and state in ("requested", "already_running"):
+        wait_for_workspace_runtime_ready(engine, project_id, timeout_seconds=wait_ready_seconds)
+    return state
 
 
 def recover_local_orphan(project_id, member_id, body, operator, session):

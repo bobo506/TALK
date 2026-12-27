@@ -417,11 +417,15 @@ async function doLoginV2(providedKey = null, { persistent = true, trusted = fals
   const request = ++loginRequest;
   loggingOut = false;
   apiKey = nextKey;
-  // 换账号 / 重新登录先清零旁观能力，再由已认证接口重新加载，不继承旧响应。
+  // 换账号 / 重新登录先清零旁观能力与激活刷新定时器，再由已认证接口重新加载，不继承旧响应。
   resetMyPermissions();
+  if (typeof clearWorkspaceActivateTimers === "function") clearWorkspaceActivateTimers();
+  workspaceActivateToken += 1;
   const current = () => request === loginRequest && apiKey === nextKey && !loggingOut;
   const failLogin = () => {
     resetMyPermissions();
+    if (typeof clearWorkspaceActivateTimers === "function") clearWorkspaceActivateTimers();
+    workspaceActivateToken += 1;
     apiKey = "";
     myId = "";
     myKind = "";
@@ -615,6 +619,8 @@ logoutBtn.addEventListener("click", () => {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (typeof clearWorkspaceActivateTimers === "function") clearWorkspaceActivateTimers();
+  workspaceActivateToken += 1;
   if (ws) {
     ws.close();
     ws = null;
@@ -683,9 +689,12 @@ async function loadProjects() {
     if (activeProjectId) {
       localStorage.setItem(activeProjectStorageKey(), activeProjectId);
       blackboardOpen = true;
+      if (typeof activateWorkspaceRuntime === "function") void activateWorkspaceRuntime(activeProjectId);
       await loadProjectAgents();
       await loadProjectTasks({ silent: true });
     } else {
+      clearWorkspaceActivateTimers();
+      workspaceActivateToken += 1;
       localStorage.removeItem(activeProjectStorageKey());
       projectAgents = [];
       projectTasks = [];
@@ -696,6 +705,8 @@ async function loadProjects() {
     renderProjectStrip();
     renderWorkspaceMode();
   } catch (err) {
+    clearWorkspaceActivateTimers();
+    workspaceActivateToken += 1;
     projects = [];
     activeProjectId = null;
     projectAgents = [];
@@ -703,6 +714,60 @@ async function loadProjects() {
     selectedTaskTree = null;
     blackboardOpen = false;
     console.error(err);
+  }
+}
+
+let workspaceActivateToken = 0;
+let workspaceActivateTimers = [];
+
+function clearWorkspaceActivateTimers() {
+  if (typeof clearTimeout === "function") {
+    for (const timer of workspaceActivateTimers) clearTimeout(timer);
+  }
+  workspaceActivateTimers = [];
+}
+
+async function activateWorkspaceRuntime(projectId) {
+  const token = ++workspaceActivateToken;
+  clearWorkspaceActivateTimers();
+  if (!projectId || typeof apiFetch !== "function") return null;
+  const isHuman = typeof currentMemberIsHuman === "function"
+    ? Boolean(currentMemberIsHuman())
+    : (typeof myKind === "string" && myKind === "human");
+  if (!isHuman) return null;
+  const memberId = typeof myId === "string" ? myId : "";
+  const isStillCurrent = () => (
+    token === workspaceActivateToken
+    && projectId === activeProjectId
+    && memberId === (typeof myId === "string" ? myId : "")
+    && !(typeof loggingOut === "boolean" && loggingOut)
+  );
+  try {
+    const res = await apiFetch(`/api/local/workspaces/${encodeURIComponent(projectId)}/activate`, {
+      method: "POST",
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    if (body?.runtime_state === "requested" && isStillCurrent() && typeof setTimeout === "function") {
+      for (const delayMs of [2500, 6000]) {
+        let timerId = null;
+        timerId = setTimeout(() => {
+          workspaceActivateTimers = workspaceActivateTimers.filter((id) => id !== timerId);
+          if (!isStillCurrent()) return;
+          if (typeof loadProjectAgents === "function") {
+            void loadProjectAgents().then(() => {
+              if (!isStillCurrent()) return;
+              if (typeof renderWorkspaceMode === "function") renderWorkspaceMode();
+            }).catch(() => {});
+          }
+          if (typeof roleRequestApp !== "undefined") void roleRequestApp?.refresh?.();
+        }, delayMs);
+        workspaceActivateTimers.push(timerId);
+      }
+    }
+    return body;
+  } catch (_) {
+    return null;
   }
 }
 
@@ -805,6 +870,10 @@ async function loadSelectedTaskTree({ silent = false } = {}) {
 async function setActiveProject(projectId) {
   if (!projectId || !projects.some(project => project.project_id === projectId)) return;
   if (projectId === activeProjectId) {
+    if (typeof activateWorkspaceRuntime === "function"
+        && (!Array.isArray(workspaceActivateTimers) || workspaceActivateTimers.length === 0)) {
+      void activateWorkspaceRuntime(projectId);
+    }
     setBlackboardOpen(true);
     return;
   }
@@ -829,6 +898,7 @@ async function setActiveProject(projectId) {
   blackboardOpen = true;
   projectTasks = []; projectAgents = []; taskTreeError = "";
   renderProjectStrip(); renderWorkspaceMode();
+  if (typeof activateWorkspaceRuntime === "function") void activateWorkspaceRuntime(projectId);
   try {
     await Promise.all([loadProjectAgents(), loadGroups()]);
     if (projectId !== activeProjectId) return;

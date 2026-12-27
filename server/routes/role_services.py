@@ -10,12 +10,13 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from server.auth import get_current_member
 from server.db import get_session
 from server.models import (
     Member,
+    ProjectRole,
     RoleServiceLaunchClaimOut,
     RoleServiceLaunchClaimRequest,
     RoleServiceLaunchReportOut,
@@ -36,7 +37,12 @@ from server.models import (
     ProjectStartupRequest,
 )
 from server.role_service_recovery import recovery_plan, recover_stopped
-from server.local_runtime import require_local_runtime, recover_local_human_stop, recover_local_orphan
+from server.local_runtime import (
+    DEFAULT_WORKSPACE_READY_WAIT_SECONDS,
+    require_local_runtime,
+    recover_local_human_stop,
+    recover_local_orphan,
+)
 from server.role_services import (
     claim_role_service_launch,
     list_role_services,
@@ -123,7 +129,9 @@ def start_project_role_service(
     **不返回任何 token**，不直接spawn角色；已绑定本机入口时确保后台宿主可用。
     """
     _require_human(current)
-    require_local_runtime(session.get_bind(), project_id)
+    role = session.get(ProjectRole, (project_id, member_id))
+    wait_seconds = DEFAULT_WORKSPACE_READY_WAIT_SECONDS if (role is not None and role.storage_layout == "workspace-v1") else 0.0
+    require_local_runtime(session.get_bind(), project_id, wait_ready_seconds=wait_seconds)
     return start_role_service(project_id, member_id, current, session)
 
 
@@ -187,7 +195,15 @@ def start_all_project_role_services(
     部分失败不整体回滚。
     """
     _require_human(current)
-    require_local_runtime(session.get_bind(), project_id)
+    layout_query = select(ProjectRole.storage_layout).where(ProjectRole.project_id == project_id)
+    if body.member_ids:
+        layout_query = layout_query.where(ProjectRole.member_id.in_(body.member_ids))
+    needs_workspace_ready = any(layout == "workspace-v1" for layout in session.exec(layout_query).all())
+    require_local_runtime(
+        session.get_bind(),
+        project_id,
+        wait_ready_seconds=DEFAULT_WORKSPACE_READY_WAIT_SECONDS if needs_workspace_ready else 0.0,
+    )
     return start_all_role_services(project_id, body.member_ids, current, session)
 
 

@@ -211,7 +211,7 @@ test('信任模式无 Key 登录时加载权限并允许只读进入未加入的
   assert.equal(run(context, 'canEnterGroup("group:task-1")'), true);
   run(context, 'setActiveGroup("group:task-1")');
   assert.equal(run(context, 'activeGroupReadOnly()'), true);
-  assert.equal(fetchStub.calls.filter((call) => call.method !== 'GET').length, 0);
+  assert.equal(fetchStub.calls.filter((call) => call.method !== 'GET' && !call.url.endsWith('/activate')).length, 0);
 });
 
 test('信任模式权限为 false、错误或字段不符时拒绝未加入的对话', async () => {
@@ -605,7 +605,7 @@ test('one stop control sends pause-tree for the root and preserves child scope',
   assert.match(stop.title,/子任务/);
   assert.ok(actions.every(el=>!['暂停整棵任务树','授权继续一批','在风险边界暂停','终止整棵任务树'].includes(el.textContent)));
   await stop.handlers.click[0]();
-  const posts=fetchStub.calls.filter(c=>c.method==='POST');
+  const posts=fetchStub.calls.filter(c=>c.method==='POST'&&!c.url.endsWith('/activate'));
   assert.equal(posts.length,1); assert.equal(posts[0].url,'/api/tasks/285/pause-tree');
 });
 
@@ -618,7 +618,7 @@ test('stopped and awaiting-human tasks expose no resume or extra termination act
     context.noticeTask=root; context.noticeTree={root};
     assert.match(run(context,'workspaceTaskNotice(noticeTask,noticeTree)'),control_status==='paused'?/已中止/:/等待人工/);
   }
-  assert.equal(fetchStub.calls.filter(c=>c.method==='POST').length,0);
+  assert.equal(fetchStub.calls.filter(c=>c.method==='POST'&&!c.url.endsWith('/activate')).length,0);
 });
 
 test('milestone acceptance remains human-only and requires a satisfied test gate',async()=>{

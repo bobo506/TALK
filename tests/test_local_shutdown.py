@@ -88,6 +88,7 @@ def test_runtime_stop_spawn_and_marker(client, monkeypatch, tmp_path):
     config = str(tmp_path / 'runtime.json')
     monkeypatch.setenv('TALK_API_CONTROL_FILE', str(marker))
     monkeypatch.setenv('TALK_RUNTIME_CONFIG', config)
+    monkeypatch.setattr(local_shutdown.local_runtime, 'running_runtime_configs', lambda engine, fallback_config=None: [config])
     calls = []
     def spawn(argv, **kwargs):
         calls.append((argv, kwargs))
@@ -116,12 +117,130 @@ def test_runtime_stop_spawn_and_marker(client, monkeypatch, tmp_path):
 
 def test_runtime_spawn_failure_does_not_write(client, monkeypatch, tmp_path):
     marker = tmp_path / 'marker'
+    config = str(tmp_path / 'runtime.json')
     monkeypatch.setenv('TALK_API_CONTROL_FILE', str(marker))
-    monkeypatch.setenv('TALK_RUNTIME_CONFIG', str(tmp_path / 'runtime.json'))
+    monkeypatch.setenv('TALK_RUNTIME_CONFIG', config)
+    monkeypatch.setattr(local_shutdown.local_runtime, 'running_runtime_configs', lambda engine, fallback_config=None: [config])
     def fail(*args, **kwargs):
         raise OSError('private detail')
     monkeypatch.setattr(local_shutdown.subprocess, 'Popen', fail)
     response = client.post('/api/local/shutdown')
     assert response.status_code == 409
     assert response.json() == {'detail': 'shutdown_unavailable'}
+    assert not marker.exists()
+
+
+def test_multi_project_shutdown_stops_all_running_and_waits_for_every_process(client, monkeypatch, tmp_path):
+    marker = tmp_path / 'marker'
+    cfg_a = str(tmp_path / 'a-runtime.json')
+    cfg_b = str(tmp_path / 'b-runtime.json')
+    monkeypatch.setenv('TALK_API_CONTROL_FILE', str(marker))
+    monkeypatch.setattr(local_shutdown.local_runtime, 'running_runtime_configs',
+                        lambda engine, fallback_config=None: [cfg_a, cfg_b])
+    waited = []
+    calls = []
+    def spawn(argv, **kwargs):
+        cfg = argv[argv.index('--config') + 1]
+        calls.append(cfg)
+        return SimpleNamespace(wait=lambda cfg=cfg: (waited.append(cfg) or 0))
+    class ImmediateThread:
+        def __init__(self, target, daemon):
+            self.target = target
+        def start(self):
+            self.target()
+    monkeypatch.setattr(local_shutdown.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(local_shutdown.threading, 'Thread', ImmediateThread)
+    response = client.post('/api/local/shutdown')
+    assert response.status_code == 202
+    assert response.json() == {'status': 'stopping', 'runtime': True}
+    assert calls == [cfg_a, cfg_b]
+    assert waited == [cfg_a, cfg_b]
+    assert marker.read_text(encoding='utf-8') == 'stop'
+
+
+def test_multi_project_shutdown_keeps_api_alive_when_any_runtime_fails(client, monkeypatch, tmp_path):
+    marker = tmp_path / 'marker'
+    cfg_a = str(tmp_path / 'a-runtime.json')
+    cfg_b = str(tmp_path / 'b-runtime.json')
+    monkeypatch.setenv('TALK_API_CONTROL_FILE', str(marker))
+    monkeypatch.setattr(local_shutdown.local_runtime, 'running_runtime_configs',
+                        lambda engine, fallback_config=None: [cfg_a, cfg_b])
+    waited = []
+    def spawn(argv, **kwargs):
+        cfg = argv[argv.index('--config') + 1]
+        code = 1 if cfg == cfg_a else 0
+        return SimpleNamespace(wait=lambda cfg=cfg, code=code: (waited.append(cfg), code)[1])
+    class ImmediateThread:
+        def __init__(self, target, daemon):
+            self.target = target
+        def start(self):
+            self.target()
+    monkeypatch.setattr(local_shutdown.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(local_shutdown.threading, 'Thread', ImmediateThread)
+    response = client.post('/api/local/shutdown')
+    assert response.status_code == 202
+    assert waited == [cfg_a, cfg_b]
+    assert not marker.exists()
+
+
+def test_shutdown_skips_idle_env_runtime_and_stops_api_directly(client, monkeypatch, tmp_path):
+    marker = tmp_path / 'marker'
+    monkeypatch.setenv('TALK_API_CONTROL_FILE', str(marker))
+    monkeypatch.setenv('TALK_RUNTIME_CONFIG', str(tmp_path / 'idle-runtime.json'))
+    calls = []
+    monkeypatch.setattr(local_shutdown.subprocess, 'Popen', lambda *a, **kw: calls.append(a))
+    response = client.post('/api/local/shutdown')
+    assert response.status_code == 202
+    assert response.json() == {'status': 'stopping', 'runtime': False}
+    assert calls == []
+    assert marker.read_text(encoding='utf-8') == 'stop'
+
+
+def test_shutdown_orders_attached_before_owned_and_reaps_on_partial_spawn_error(client, monkeypatch, tmp_path):
+    marker = tmp_path / 'marker'
+    cfg_attached = str(tmp_path / 'attached.json')
+    cfg_owned = str(tmp_path / 'owned.json')
+    monkeypatch.setenv('TALK_API_CONTROL_FILE', str(marker))
+    monkeypatch.setattr(local_shutdown.local_runtime, 'running_runtime_configs',
+                        lambda engine, fallback_config=None: [cfg_attached, cfg_owned])
+    monkeypatch.setattr(local_shutdown, '_partition_shutdown_configs',
+                        lambda cfgs: ([cfg_attached], [cfg_owned]))
+    events = []
+    def spawn(argv, **kwargs):
+        cfg = argv[argv.index('--config') + 1]
+        events.append(('spawn', cfg))
+        return SimpleNamespace(wait=lambda cfg=cfg: (events.append(('wait', cfg)) or 0))
+    class ImmediateThread:
+        def __init__(self, target, daemon):
+            self.target = target
+        def start(self):
+            self.target()
+    monkeypatch.setattr(local_shutdown.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(local_shutdown.threading, 'Thread', ImmediateThread)
+    response = client.post('/api/local/shutdown')
+    assert response.status_code == 202
+    assert events == [
+        ('spawn', cfg_attached), ('wait', cfg_attached),
+        ('spawn', cfg_owned), ('wait', cfg_owned),
+    ]
+    assert marker.read_text(encoding='utf-8') == 'stop'
+
+    # Partial Popen OSError in wave 1 must reap already-spawned processes and not write marker.
+    marker.unlink()
+    cfg_a = str(tmp_path / 'a.json')
+    cfg_b = str(tmp_path / 'b.json')
+    monkeypatch.setattr(local_shutdown.local_runtime, 'running_runtime_configs',
+                        lambda engine, fallback_config=None: [cfg_a, cfg_b])
+    monkeypatch.setattr(local_shutdown, '_partition_shutdown_configs',
+                        lambda cfgs: ([cfg_a, cfg_b], []))
+    reaped = []
+    def fail_second(argv, **kwargs):
+        cfg = argv[argv.index('--config') + 1]
+        if cfg == cfg_b:
+            raise OSError('spawn boom')
+        return SimpleNamespace(wait=lambda: (reaped.append(cfg) or 0))
+    monkeypatch.setattr(local_shutdown.subprocess, 'Popen', fail_second)
+    response = client.post('/api/local/shutdown')
+    assert response.status_code == 409
+    assert reaped == [cfg_a]
     assert not marker.exists()

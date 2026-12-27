@@ -104,7 +104,26 @@ def runtime_notice(home, message):
         pass
 
 
+def ensure_runtime_binding(home, config):
+    """Refresh .talk/runtime.local.json against home/config.toml without spawning talk_runtime."""
+    if config is None:
+        return False
+    config_toml = Path(home) / 'config.toml'
+    if not config_toml.is_file():
+        return False
+    try:
+        from scripts.talk_runtime import load_config
+        from server.local_runtime import bind_local_runtime
+        loaded = load_config(config)
+        bind_local_runtime(config, loaded, config_path=config_toml, home_dir=Path(home))
+        return True
+    except Exception:
+        runtime_notice(home, 'runtime 绑定刷新未完成；按需激活前请核对配置。')
+        return False
+
+
 def start_runtime(home, config, env):
+    """Manual fallback helper to start a single runtime; desktop run() activates projects on demand."""
     if config is None:
         runtime_notice(home, '未找到 runtime 配置，角色不会自动启动。')
         return
@@ -372,8 +391,8 @@ def run(home, env):
     child_env.pop('TALK_RUNTIME_CONFIG', None)
     if runtime_config is not None:
         child_env['TALK_RUNTIME_CONFIG'] = str(runtime_config)
+        ensure_runtime_binding(home, runtime_config)
     if action == 'attach':
-        start_runtime(home, runtime_config, child_env)
         onboard_and_write(home, env)
         launch_window(url, env)
         return 0
@@ -383,7 +402,6 @@ def run(home, env):
         service.start()
         owns_service = True
         service.wait_healthy(url)
-        start_runtime(home, runtime_config, child_env)
         onboard_and_write(home, env)
         launch_window(url, env)
     except BaseException:
