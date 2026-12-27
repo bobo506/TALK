@@ -21,23 +21,27 @@ from scripts.runner_installations import codex_recipe, workbuddy_recipe
 CODEX_RUNNER_ID = "runner:codex-local"
 CODEX_PROVIDER_ID = "openai"
 CODEX_CONNECTION_REF = "native-codex-chatgpt-login"
+KIMI_RUNNER_ID = "runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33"
+KIMI_UPGRADE_MODELS = (("k3.2-flash", "K3.2 Flash"),)
 CODEX_UPGRADE_MODELS = (
     ("gpt-6.2-astra", "GPT-6.2 Astra"),
     ("gpt-6.2-sol", "GPT-6.2 Sol"),
 )
 RUNNER_SEEDS = (
     (CODEX_RUNNER_ID, "codex", "Codex CLI"),
-    ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "kimi-code", "Kimi Code · K2.8 Preview 执行"),
+    (KIMI_RUNNER_ID, "kimi-code", "Kimi Code · K2.8 Preview 执行"),
     ("runner:dsh-deepseek-local", "dsh", "DeepSeek Harness CLI"),
     ("runner:antigravity-local", "antigravity", "Antigravity CLI"),
 )
 MODEL_SEEDS = tuple(
     (CODEX_RUNNER_ID, model_id, model_id, display_name, CODEX_PROVIDER_ID, CODEX_CONNECTION_REF)
     for model_id, display_name in (("gpt-6.1-terra", "GPT-6.1 Terra"), *CODEX_UPGRADE_MODELS)
+) + tuple(
+    (KIMI_RUNNER_ID, model_id, f"kimi-code/{model_id}", label, "managed:kimi-code", "native-kimi-code-managed-login")
+    for model_id, label in (
+        ("kimi-for-coding", "K2.8 Preview"), ("k3", "K3"), ("k3.1-pro", "K3.1 Pro"), *KIMI_UPGRADE_MODELS,
+    )
 ) + (
-    ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "kimi-for-coding", "kimi-code/kimi-for-coding", "K2.8 Preview", "managed:kimi-code", "native-kimi-code-managed-login"),
-    ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "k3", "kimi-code/k3", "K3", "managed:kimi-code", "native-kimi-code-managed-login"),
-    ("runner:kimi-code-1aabe894a3c21096ad9c7f5211aa7e33", "k3.1-pro", "kimi-code/k3.1-pro", "K3.1 Pro", "managed:kimi-code", "native-kimi-code-managed-login"),
     ("runner:dsh-deepseek-local", "deepseek-flash", "deepseek-flash", "DeepSeek Flash · max", "deepseek-official", "native-dsh-user-env"),
 )
 WORKBUDDY_RUNNER = ("runner:workbuddy-embedded-cli", "workbuddy", "WorkBuddy 内置CLI")
@@ -122,7 +126,7 @@ def seed_workspace_runners(session, actor_id, config):
             continue
         # An alternative registration (even retired) must not get a competing default.
         if runtime in registered:
-            if runtime != "antigravity":
+            if runtime not in ("antigravity", "kimi-code"):
                 continue
             existing = session.get(RunnerRegistry, runner_id)
             if not existing or existing.runtime != runtime or existing.adapter_status == "retired":
@@ -137,9 +141,7 @@ def seed_workspace_runners(session, actor_id, config):
 
 def _seed_catalog(session, actor_id, workbuddy_enabled, selected=None):
     """Stage registrations and model choices without committing the caller's transaction."""
-    import hashlib
-    from sqlmodel import select
-    from server.models import RunnerRegistry, RunnerModelChoice
+    from server.models import RunnerRegistry
     from scripts.antigravity_role_setup import MODEL_CHOICES, RUNNER_ID
 
     created = {"runners": 0, "models": 0}
@@ -160,11 +162,24 @@ def _seed_catalog(session, actor_id, workbuddy_enabled, selected=None):
             created["runners"] += 1
         elif current.runtime != runtime or current.adapter_status == "retired":
             continue
+        elif selected is not None and runner_id == KIMI_RUNNER_ID:
+            # New workspaces must not restore legacy choices on an existing Kimi installation.
+            upgrades = {model_id for model_id, _ in KIMI_UPGRADE_MODELS}
+            models = tuple(row for row in models if row[0] != runner_id or row[1] in upgrades)
         eligible.add(runner_id)
     session.flush()
+    created["models"] = seed_model_choices(session, actor_id, (row for row in models if row[0] in eligible))
+    return created
+
+
+def seed_model_choices(session, actor_id, models):
+    """Insert missing choices for verified runners without altering existing or retired rows."""
+    import hashlib
+    from sqlmodel import select
+    from server.models import RunnerModelChoice
+
+    added = 0
     for runner_id, model_id, alias, display, provider, connection, capabilities in models:
-        if runner_id not in eligible:
-            continue
         if session.exec(select(RunnerModelChoice).where(
                 RunnerModelChoice.runner_id == runner_id,
                 RunnerModelChoice.model_id == model_id,
@@ -178,8 +193,8 @@ def _seed_catalog(session, actor_id, workbuddy_enabled, selected=None):
                                       model_source="builtin", provider_id=provider, connection_ref=connection,
                                       model_alias=alias, model_display_name=display,
                                       source_kind="declared", capabilities=capabilities, created_by=actor_id))
-        created["models"] += 1
-    return created
+        added += 1
+    return added
 
 
 

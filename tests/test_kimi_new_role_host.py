@@ -57,6 +57,10 @@ class NewKimiRoleHostTests(unittest.TestCase):
         self.runtime.reconcile_hosts([])
         self.assertFalse(self.spawned)
         self.key()
+        # Discovery alone must not start a role. An explicit launch requests its host.
+        self.runtime.reconcile_hosts([self.role])
+        self.assertFalse(self.spawned)
+        self.role['service']['current_launch'] = {'action': 'start', 'state': 'pending'}
         self.runtime.reconcile_hosts([self.role])
         self.runtime.reconcile_hosts([self.role])
         self.assertEqual(len(self.spawned), 1)
@@ -66,6 +70,15 @@ class NewKimiRoleHostTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--expected-model-alias') + 1], 'kimi-code/k3.1-pro')
         self.assertEqual(argv[argv.index('--task-profile') + 1], 'review')
         self.assertFalse(any(call[0] == 'POST' for call in self.client.calls))
+
+    def test_flash_launch_keeps_the_managed_model_alias(self):
+        self.key()
+        self.role['model'].update(model_id='k3.2-flash', model_alias='kimi-code/k3.2-flash')
+        self.role['service']['current_launch'] = {'action': 'start', 'state': 'pending'}
+        self.runtime.reconcile_hosts([self.role])
+        self.assertEqual(len(self.spawned), 1)
+        argv = self.spawned[0][1]
+        self.assertEqual(argv[argv.index('--expected-model-alias') + 1], 'kimi-code/k3.2-flash')
 
     def test_public_roles_dto_shape_keeps_control_kind_in_service_not_runner(self):
         role = deepcopy(self.role)
@@ -98,6 +111,7 @@ class NewKimiRoleHostTests(unittest.TestCase):
         directory = self.root / 'state' / 'old'; directory.mkdir()
         self.config['hosts'] = [{'member_id': 'agent:new', 'argv': [sys.executable, 'old.py'],
             'health_file': str(directory / 'health.json'), 'drain_file': str(directory / 'drain.request')}]
+        self.role['service']['current_launch'] = {'action': 'start', 'state': 'pending'}
         self.runtime.reconcile_hosts([self.role])
         self.assertEqual(self.spawned[0][1], [sys.executable, 'old.py'])
         self.assertFalse(self.client.calls)

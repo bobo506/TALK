@@ -14,6 +14,7 @@ import server.db as db
 from tests.test_auth_trusted import main
 from server.auth import ensure_local_operator
 from server import local_runtime
+from scripts.portable_bootstrap import KIMI_RUNNER_ID
 from server.models import (Member, Project, ProjectAgent, ProjectRole, RoleProvisionHostConfig,
                            RunnerModelChoice, RunnerRegistry)
 
@@ -124,6 +125,50 @@ class LocalWorkspaceTests(unittest.TestCase):
                                  json={"effort": effort})
             self.assertEqual(changed.status_code, 200, changed.text)
             self.assertEqual(changed.json()["binding"]["effective_effort"], effort)
+
+    def test_kimi_flash_on_fresh_workspace_and_existing_runner(self):
+        self.template["kimi"] = {"enabled": True, "task_profiles": {}}
+        with patch("shutil.which", return_value="kimi"):
+            project = self.call().json()["project_id"]
+        client = TestClient(main.app, client=("127.0.0.1", 50000))
+        path = f"/api/runners/{KIMI_RUNNER_ID}/model-choices"
+        choices = client.get(path).json()
+        self.assertCountEqual([c["model_id"] for c in choices], ["kimi-for-coding", "k3", "k3.1-pro", "k3.2-flash"])
+        flash = next(c for c in choices if c["model_id"] == "k3.2-flash")
+        self.assertEqual(flash["model_display_name"], "K3.2 Flash")
+        response = client.post(f"/api/projects/{project}/roles", json={
+            "operation_key": "op-kimi-flash-001", "role_name": "Flash",
+            "runner_id": KIMI_RUNNER_ID, "choice_id": flash["choice_id"]})
+        self.assertEqual(response.status_code, 201, response.text)
+        member = response.json()["role"]["member_id"]
+        binding = client.get(f"/api/projects/{project}/agents/{member}/binding").json()["binding"]
+        self.assertEqual(binding["model_id"], "k3.2-flash")
+        self.assertEqual(binding["model_alias"], "kimi-code/k3.2-flash")
+        self.assertEqual(binding["provider_id"], "managed:kimi-code")
+        self.assertEqual(binding["connection_ref"], "native-kimi-code-managed-login")
+
+    def test_kimi_upgrade_only_adds_flash_and_respects_retirement(self):
+        from datetime import datetime, timezone
+        self.template["kimi"] = {"enabled": True}
+        with Session(self.engine) as session:
+            session.add(RunnerRegistry(runner_id=KIMI_RUNNER_ID, runtime="kimi-code", display_name="Custom",
+                                       control_kind="managed_cli", created_by="human:operator"))
+            session.commit()
+        with patch("shutil.which", return_value="kimi"):
+            self.assertEqual(self.call().status_code, 200)
+        query = select(RunnerModelChoice).where(RunnerModelChoice.runner_id == KIMI_RUNNER_ID)
+        with Session(self.engine) as session:
+            flash = session.exec(query).one()
+            self.assertEqual(flash.model_id, "k3.2-flash")
+            flash.retired_at = datetime.now(timezone.utc)
+            session.commit()
+        other = self.base / "another"
+        other.mkdir()
+        with patch("shutil.which", return_value="kimi"):
+            self.assertEqual(self.call(other).status_code, 200)
+        with Session(self.engine) as session:
+            self.assertIsNotNone(session.exec(query).one().retired_at)
+            self.assertEqual(session.get(RunnerRegistry, KIMI_RUNNER_ID).display_name, "Custom")
 
     def test_antigravity_missing_disabled_and_custom_template(self):
         with patch("scripts.antigravity_role_setup.detect_executable", return_value=None):

@@ -291,6 +291,33 @@ display_name = "K3.1 Pro"
         self.assertEqual(parsed['models']['kimi-code/k3.1-pro']['support_efforts'], ['medium', 'high'])
         self.assertFalse((self.state/'kimi-dynamic/prj_1/agent_one/task-profile.json').exists())
 
+    def test_flash_uses_managed_login_model_and_reported_efforts(self):
+        with sqlite3.connect(self.dbpath) as db:
+            db.execute("UPDATE project_role_bindings SET model_alias=?, model_id=?",
+                       ("kimi-code/k3.2-flash", "k3.2-flash"))
+        db.close()
+
+        def login_with_flash(argv, cwd, env, check):
+            target = Path(env["KIMI_CODE_HOME"]) / "config.toml"
+            target.write_text('''[providers."managed:kimi-code"]
+[models."kimi-code/k3.2-flash"]
+provider = "managed:kimi-code"
+model = "k3.2-flash"
+max_context_size = 1048576
+support_efforts = ["low", "high", "max"]
+default_effort = "high"
+''', encoding="utf-8")
+            return type("Result", (), {"returncode": 0})()
+
+        self.run_setup(login_with_flash)
+        path = self.state / "native/prj_1/agent_one/.kimi-code/config.toml"
+        models = setup.tomllib.loads(path.read_text(encoding="utf-8"))["models"]
+        self.assertEqual(list(models), ["kimi-code/k3.2-flash"])
+        flash = models["kimi-code/k3.2-flash"]
+        self.assertEqual(flash["model"], "k3.2-flash")
+        self.assertEqual(flash["default_effort"], "high")
+        self.assertEqual(setup.canonical_support_efforts(flash["support_efforts"]), ["low", "high", "max"])
+
     def test_login_model_can_be_used_without_manual_user_model_config(self):
         (self.manual / 'config.toml').unlink()
         def login_with_model(argv, cwd, env, check):
