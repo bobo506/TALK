@@ -15,7 +15,7 @@
   - 前端与规范检查：`node --check web/workspace.js` 与 `git diff --check` 通过；7 组前端 Node UI 套件 **182 pass, 0 fail**。
   - 独立只读对抗复核（`ffba5d91-7e15-4985-9967-747b4e08038e`）：首审指出 1×P1（`handle_incoming_message` 报 `busy` PUT 瞬时失败永久卡死 `busy` 阻断人工停止）+ 3×P2（`report_worker_error` 缺 `run_lock`/归属对称守卫、`execution_session` `finally` 漏停 `heartbeat_task`、单测防抖与边界缺口）+ 若干 Minor → 集中返修后第 2 轮定向复验 **`VERDICT: APPROVED`**（并顺手补齐 1 处测试夹具 `'type': 'text'` 字段）。
   - 待收取任务对账：`GET /api/tasks?workflow_status=submitted` 核实为 `0` 条。
-- **边界与待人工验收**：未修改 `server/role_services.py` 90 秒心跳与 `status="error"` 的 `unknown` 保护契约，未改动任务状态机、权限或生产 DB/私钥，未主动停启现网 `Helium` 进程。新代码在用户后续对角色「关闭→启动」（加载新版 `cli_bridge`）及强刷新页面（加载 `workspace.js?v=20261227-instance-error-hint`）后生效。
+- **边界与人工验收**：未修改 `server/role_services.py` 90 秒心跳与 `status="error"` 的 `unknown` 保护契约，未改动任务状态机、权限或生产 DB/私钥，未主动停启现网 `Helium` 进程。代码提交 `fb387b1` 已推送并经用户实机验收通过（2026-12-28）。
 
 ## 2026-12-27 · Kimi Code / Codex 官方授权进行中自动轮询与详情按钮同步修复
 

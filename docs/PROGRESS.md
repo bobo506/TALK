@@ -2,13 +2,13 @@
 
 ## Latest
 
-Updated: 2026-12-27 (+08:00)
+Updated: 2026-12-28 (+08:00)
 Role: Antigravity 会话（用户明确授权直接开发自测 + 独立只读对抗复核子代理）
 
-**当前结论**：**受管执行端 `status="error"` 永久残留与前端待核实提示区分修复**已完成开发、全套回归验证（bridge/诊断 209 项 + `antigravity`/`codex` 44 项 + `role_services` 保活 7 项 + 前端 UI 182 项全绿）并通过 2 轮独立只读对抗复核 **`APPROVED`**。本次修复根治任务预检重试失败、非查询队列异常与受管单条消息失败将存活执行端永久锁死在 `error` 进而误报“无法确认执行端仍在运行”的问题，并补齐任务执行期 `busy → idle` 与 `instance_unavailable` 提示区分。现网 `Helium` 未主动重启，待用户空闲时对角色「关闭→启动」并强刷页面生效。
+**当前结论**：**受管执行端 `status="error"` 永久残留与前端待核实提示区分修复（`fb387b1`）**已完成开发、全套回归验证（bridge/诊断 209 项 + `antigravity`/`codex` 44 项 + `role_services` 保活 7 项 + 前端 UI 182 项全绿）、2 轮独立只读对抗复核 **`APPROVED`**，并已通过用户实机验收（2026-12-28）。连同前两片（`da23258` 多项目按需激活与退服全停、`e8ee2e1` 官方授权进行中自动轮询与详情按钮同步）均已合入 `origin/codex/terminal-return-codex` 与 `origin/main`，当前无挂起阻塞项。
 
 ### 1) Current Progress
-- **受管执行端 `status="error"` 永久残留与前端提示区分（2026-12-27，独立复核 `APPROVED`）**：
+- **受管执行端 `status="error"` 永久残留与前端提示区分（2026-12-27，`fb387b1`，独立复核 `APPROVED`，2026-12-28 用户实机验收通过）**：
   - `bridges/cli_bridge.py`：任务领取执行双路径（`execution_session` 与普通 CLI）补齐 `busy → idle` 上报与 `heartbeat_task` 清理；新增 `report_worker_error` / `recover_worker_error` 对称归属与 `run_lock` 守卫，覆盖预检重试成功、毒任务达限、任务消失及非查询队列异常后的自动恢复；`handle_incoming_message` 异常不再残留 `current_task_id`，`handle_message` `finally` 对 `busy` PUT 失败无条件回退 `idle`、对受管单条消息失败恢复 `idle` 并保留 `last_error`。
   - `web/workspace.js` & `web/index.html`：区分 `instance_heartbeat_expired`、`instance_unavailable` 与 `instance_identity_mismatch` 提示文案（保留原有启动门控与轮询），缓存标签更新为 `?v=20261227-instance-error-hint`。
   - `tests/test_queue_poll_status_recovery.py` & `tests/workspace_role_services.test.cjs`：补齐 8 组状态恢复/归属隔离/锁守卫与前端提示区分测试。
@@ -44,7 +44,7 @@ Role: Antigravity 会话（用户明确授权直接开发自测 + 独立只读�
 - **已知遗留与保留项**：`scripts/talk_desktop.py` 历史 mojibake（未修）；本地历史分支及仓库根 5 个既有未跟踪目录（`.codex/`、`.kimi-code/`、`.talk/agents/agent_workbuddy/`、`.workbuddy/`、`Microsoft/`）保持不动。
 
 ### 3) Next Plan
-- 用户空闲时对 `memory` 下的 `Helium`（及其他需加载新版 bridge 的运行中角色）执行一次普通「关闭 → 启动」，并按 `Ctrl+F5` 强刷 TALK 页面（加载 `workspace.js?v=20261227-instance-error-hint`）：① `Helium` 立即恢复绿色「启动成功」，且今后单次预检重试/任务执行/单条聊天失败不再把存活执行端锁死在「运行状态待核实」；② 若确实出现实例异常，前端准确提示实例不可用/刚发生异常而非误报宿主失联。
+- 本轮三片修复（`da23258`、`e8ee2e1`、`fb387b1`）均已闭环验收并同步 `main`，等待下一明确切片指令。
 - 当前 Codex 新建目录提供 GPT‑6.2 Astra、GPT‑6.2 Sol、GPT‑6.1 Terra 和兼容现有角色的 GPT‑6 Astra。既有角色迁移经确认后再推进。
 
 ### 4) Verification
